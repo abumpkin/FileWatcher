@@ -1,0 +1,23 @@
+# 个人本地覆盖，不入库
+.claude/settings.local.json
+
+# 密钥/环境
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Node（选型后生效）
+node_modules/
+dist/
+build/
+coverage/
+*.log
+npm-debug.log*
+
+# 编辑器/系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
