@@ -1,0 +1,38 @@
+# clangd 配置（入库共享；.vscode/ 被 gitignore，不放这里）
+#
+# 第一段：没有 compile_commands.json 时 clangd 退回默认 c++14，
+# <filesystem>/<format>/<expected> 全报 "no member named ... in namespace 'std'"
+# （实测 6 个错）。加上后 0 错。改标准版本就改这里。
+#
+# 第二段是必需的，别删（这是实测出来的坑）：
+#   CDB 里没有头文件的条目，clangd 会拿邻近 .cpp 的条目「推断」一条，
+#   而推断时会丢掉 /std:c++latest 和 /TP → cc1 落到 -std=c++14。
+#   MSVC 的 STL 按标准门控 C++23 内容（<expected> 第 10 行是 `#if !_HAS_CXX23`），
+#   于是 std::expected 整个消失：头文件上报 no template named 'expected' in namespace 'std'。
+#   第一段的 -std=c++23 救不了它 —— 那条路径跑在 --driver-mode=cl 下，
+#   GCC 拼法的 -std= 被静默忽略。只有 -Xclang 能穿过 cl 驱动模式直达 cc1。
+#
+# 实测矩阵（clangd --check，0 errors 为通过）：
+#   拼法                     头文件+CDB  头文件无CDB  .cpp+CDB
+#   -std=c++23                  1 错         0 错        0 错
+#   -std:c++23（cl 拼法）       1 错         2 错        4 错
+#   -Xclang -std=c++23          0 错         0 错        0 错
+#   上面两段都写                1 错         1 错        4 错
+#
+# 为什么要用 If/PathMatch 限定在头文件：全局加 -Xclang -std=c++23 会把 .cpp
+# 从 CDB 给的 c++26（/std:c++latest）降级到 c++23。限定后头文件拿 c++23（够门控 STL），
+# .cpp 保留 c++26。
+#
+# 不要往这里加 /Zc:__cplusplus 或 -Zc:__cplusplus：cl.exe 专属开关，
+# clang 报 drv_unknown_argument（实测）。clangd 自己就喂正确的 __cplusplus=202302L。
+CompileFlags:
+  Add:
+    - -std=c++23
+    - -Wunused-result
+---
+If:
+  PathMatch: .*\.h(pp)?
+CompileFlags:
+  Add:
+    - -Xclang
+    - -std=c++23

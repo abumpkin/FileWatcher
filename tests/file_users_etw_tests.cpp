@@ -1,0 +1,202 @@
+#include "etw_monitor.hpp"
+#include "file_users.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <print>
+#include <string>
+#include <vector>
+#include <windows.h>
+
+// 功能测试：
+//   1) find_file_users（Restart Manager，无需管理员）
+//   2) monitor_state 纯状态机：逐进程统计 + 进程树汇总（无需管理员）
+//   3) monitor_process_tree：非管理员必须快速失败并给出提权提示，不能挂住
+namespace {
+
+    int failures = 0;
+
+    void check(const bool cond, const std::string &what) {
+        std::println("{} {}", cond ? "  ok  " : "  FAIL", what);
+        if (!cond) ++failures;
+    }
+
+    bool has_pid(const std::vector<fw::file_user> &users, DWORD pid) {
+        for (const auto &u : users) {
+            if (u.pid == pid) return true;
+        }
+        return false;
+    }
+
+    const fw::process_file_stats *find_proc(
+        const fw::monitor_report &r, std::uint32_t pid) {
+        for (const auto &p : r.processes) {
+            if (p.pid == pid) return &p;
+        }
+        return nullptr;
+    }
+
+    void test_state_machine() {
+        fw::detail::monitor_state st(100);
+        // 快照：100 有子进程 200，200 有孙进程 300，另有无关进程 400
+        st.seed_snapshot({{100, 1, L"root.exe"}, {200, 100, L"child.exe"},
+            {300, 200, L"grand.exe"}, {400, 1, L"other.exe"}});
+
+        // 监控期间新出现的进程 500（父 200）和 600（父 999，不在树里）
+        st.on_process_start(
+            500, 200, L"\\Device\\HarddiskVolume3\\bin\\late.exe");
+        st.on_process_start(
+            600, 999, L"\\Device\\HarddiskVolume3\\bin\\stranger.exe");
+
+        st.on_create(100, 0x10, L"C:\\d\\a.txt");
+        st.on_write(100, 0x10, 10);
+        st.on_read(100, 0x10, 4);
+        st.on_close(100, 0x10);
+
+        // 子进程：建、写、改名、删
+        st.on_create(200, 0x20, L"C:\\d\\b.txt");
+        st.on_write(200, 0x20, 7);
+        st.on_rename(200, 0x20, L"C:\\d\\b2.txt");
+        st.on_delete(200, 0x20, L"C:\\d\\b2.txt");
+
+        // 孙进程：读
+        st.on_create(300, 0x30, L"C:\\d\\c.bin");
+        st.on_read(300, 0x30, 100);
+
+        // 树外进程的操作不应计入
+        st.on_create(400, 0x40, L"C:\\d\\other.txt");
+        st.on_create(600, 0x60, L"C:\\d\\stranger.txt");
+
+        // 500 应被纳入（父 200 在树里）
+        st.on_create(500, 0x50, L"C:\\d\\late.txt");
+        st.on_read(500, 0x50, 3);
+
+        const fw::monitor_report r = st.build_report(1234);
+
+        check(
+            r.root_pid == 100 && r.duration_ms == 1234, "report header fields");
+
+        const auto *p100 = find_proc(r, 100);
+        const auto *p200 = find_proc(r, 200);
+        const auto *p300 = find_proc(r, 300);
+        const auto *p500 = find_proc(r, 500);
+        check(p100 && p200 && p300 && p500, "all in-tree processes reported");
+        check(find_proc(r, 400) == nullptr && find_proc(r, 600) == nullptr,
+            "out-of-tree processes excluded");
+
+        if (p100) {
+            check(p100->counts.creates == 1 && p100->counts.writes == 1 &&
+                      p100->counts.reads == 1 && p100->counts.closes == 1 &&
+                      p100->counts.write_bytes == 10 &&
+                      p100->counts.read_bytes == 4,
+                "root per-process counts");
+            check(p100->paths.size() == 1 && p100->paths[0] == L"C:\\d\\a.txt",
+                "root resolved path");
+        }
+        if (p200) {
+            check(p200->parent_pid == 100 && p200->counts.writes == 1 &&
+                      p200->counts.renames == 1 && p200->counts.deletes == 1 &&
+                      p200->counts.write_bytes == 7,
+                "child per-process counts");
+            check(p200->paths.size() == 2, "child saw both old and new names");
+        }
+        if (p300) {
+            check(p300->parent_pid == 200 && p300->counts.reads == 1 &&
+                      p300->counts.read_bytes == 100,
+                "grandchild per-process counts");
+        }
+        if (p500) {
+            check(p500->parent_pid == 200 && p500->counts.creates == 1 &&
+                      p500->counts.reads == 1 && p500->counts.read_bytes == 3,
+                "late process attached to tree");
+        }
+
+        // 汇总 = 100 + 200 + 300 + 500
+        const auto &t = r.tree_total;
+        check(t.creates == 4 && t.reads == 3 && t.writes == 2 &&
+                  t.renames == 1 && t.deletes == 1 && t.closes == 1 &&
+                  t.read_bytes == 107 && t.write_bytes == 17,
+            "tree aggregate totals");
+    }
+
+    void test_find_file_users() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path dir =
+            fs::temp_directory_path(ec) /
+            ("fw_users_" + std::to_string(::GetCurrentProcessId()));
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        const fs::path file = dir / "held.txt";
+        {
+            std::ofstream ofs(file);
+            ofs << "x";
+        }
+
+        HANDLE held = ::CreateFileW(file.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+        auto res = fw::find_file_users(file.wstring());
+        check(res.has_value(), "find_file_users on existing file");
+        if (res) {
+            check(has_pid(res->users, ::GetCurrentProcessId()),
+                "current process reported as holding the file");
+            check(res->backend == fw::user_query_backend::restart_manager,
+                "primary backend is Restart Manager");
+        }
+
+        if (held != INVALID_HANDLE_VALUE) ::CloseHandle(held);
+
+        // 关闭句柄后 RM 应查不到；兜底句柄枚举也不应再找到当前进程
+        auto res2 = fw::find_file_users(file.wstring());
+        check(
+            res2.has_value() && !has_pid(res2->users, ::GetCurrentProcessId()),
+            "closed handle is no longer reported");
+
+        // 不存在的路径必须返回 unexpected
+        check(!fw::find_file_users((dir / "nope.txt").wstring()).has_value(),
+            "missing path returns unexpected");
+
+        fs::remove_all(dir, ec);
+    }
+
+    void test_monitor_bounded() {
+        // 不管有没有管理员权限，这个调用都必须快速返回：
+        // 非管理员 -> unexpected（带提权提示）；管理员 -> 正常报告。
+        const auto t0 = std::chrono::steady_clock::now();
+        auto res = fw::monitor_process_tree(::GetCurrentProcessId(), 300);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+                            .count();
+        check(ms < 8000, "monitor_process_tree returns in bounded time");
+        if (!res) {
+            const std::wstring &e = res.error();
+            check(e.find(L"管理员") != std::wstring::npos,
+                "unprivileged failure carries elevation hint");
+            std::println("  (ETW end-to-end skipped: unprivileged, {} ms)", ms);
+        }
+        else {
+            const auto *self = find_proc(*res, ::GetCurrentProcessId());
+            check(self != nullptr, "monitor report includes target process");
+        }
+
+        // 不存在的 PID 必须失败而不是挂住
+        check(!fw::monitor_process_tree(0xFFFFFFF0u, 100).has_value(),
+            "bogus pid returns unexpected");
+    }
+
+} // namespace
+
+int main() {
+    test_state_machine();
+    test_find_file_users();
+    test_monitor_bounded();
+
+    if (failures == 0)
+        std::puts("ALL TESTS PASSED");
+    else
+        std::println("{} TEST(S) FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}

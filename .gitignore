@@ -8,13 +8,24 @@
 *.pem
 *.key
 
+# C++ / CMake（选型后生效）
+build/
+build-*/
+out/
+compile_commands.json
+*.obj
+*.pdb
+*.exe
+
 # Node（选型后生效）
 node_modules/
 dist/
-build/
 coverage/
 *.log
 npm-debug.log*
+
+# clangd 后台索引缓存（.vscode/settings.json 开了 --background-index 就会生成）
+.cache/
 
 # 编辑器/系统
 .vscode/
