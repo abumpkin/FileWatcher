@@ -1,0 +1,20 @@
+# 统一换行符：本机 core.autocrlf=true，不声明的话每次 add 都会刷 CRLF 警告，
+# 且协作时同一文件会在 LF/CRLF 之间来回抖动。
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF，否则换行内的续行/标签会错乱
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 换行符转换对二进制无意义，且可能破坏内容
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.gz binary
+*.zip binary
+*.dll binary
+*.exe binary
