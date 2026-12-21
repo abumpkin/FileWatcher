@@ -1,5 +1,6 @@
 #include "users_ui.hpp"
 
+#include "detail_dialog.hpp"
 #include "file_users.hpp"
 
 #include <Windows.h>
@@ -30,6 +31,7 @@ namespace fw {
             IDC_KILL,
             IDC_STATUS,
             IDC_LIST,
+            IDC_SHOW_DETAIL,
         };
 
         constexpr UINT WM_APP_QUERY_DONE = WM_APP + 1;
@@ -222,6 +224,37 @@ namespace fw {
             ::InvalidateRect(st.list, nullptr, TRUE);
         }
 
+        std::wstring user_detail_text(const ui_state &st, const file_user &u) {
+            std::wstring s;
+            s += std::format(L"PID：{}\n", u.pid);
+            s += std::format(
+                L"进程：{}\n", u.app_name.empty() ? L"-" : u.app_name.c_str());
+            s += std::format(L"服务：{}\n",
+                u.service_name.empty() ? L"-" : u.service_name.c_str());
+            s += std::format(L"是否服务：{}\n", u.is_service ? L"是" : L"否");
+            s += std::format(L"映像路径：{}\n",
+                u.image_path.empty() ? L"-" : u.image_path.c_str());
+            if (u.matched_paths.empty()) {
+                s += L"命中路径：-\n";
+            }
+            else {
+                s += std::format(L"命中路径（{}）：\n", u.matched_paths.size());
+                for (size_t i = 0; i < u.matched_paths.size(); ++i)
+                    s += std::format(L"  {}. {}\n", i + 1, u.matched_paths[i]);
+            }
+            s += std::format(
+                L"查询路径：{}\n", st.path.empty() ? L"-" : st.path.c_str());
+            return s;
+        }
+
+        void show_user_detail(ui_state &st, int index) {
+            if (index < 0 || static_cast<size_t>(index) >= st.users.size())
+                return;
+            const file_user &u = st.users[static_cast<size_t>(index)];
+            show_text_detail_dialog(
+                st.hwnd, st.font, st.dpi, L"进程详情", user_detail_text(st, u));
+        }
+
         void finish_query(ui_state &st, query_outcome &out) {
             st.querying = false;
             const std::wstring status = describe_result(out);
@@ -372,10 +405,14 @@ namespace fw {
             }
             HMENU menu = ::CreatePopupMenu();
             if (menu == nullptr) return;
+            ::AppendMenuW(menu, MF_STRING, IDC_SHOW_DETAIL, L"查看详情(&D)");
+            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             ::AppendMenuW(menu, MF_STRING, IDC_KILL, L"终止进程(&K)");
             ::AppendMenuW(menu, MF_STRING, IDC_REFRESH, L"刷新(&R)");
             const bool can_kill = !st.querying && has_selection(st);
             const bool can_refresh = !st.querying && !st.path.empty();
+            ::EnableMenuItem(
+                menu, IDC_SHOW_DETAIL, can_kill ? MF_ENABLED : MF_GRAYED);
             ::EnableMenuItem(menu, IDC_KILL, can_kill ? MF_ENABLED : MF_GRAYED);
             ::EnableMenuItem(
                 menu, IDC_REFRESH, can_refresh ? MF_ENABLED : MF_GRAYED);
@@ -504,6 +541,12 @@ namespace fw {
                 case IDC_KILL:
                     terminate_selected(*st);
                     return 0;
+                case IDC_SHOW_DETAIL: {
+                    const int sel =
+                        ListView_GetNextItem(st->list, -1, LVNI_SELECTED);
+                    show_user_detail(*st, sel);
+                    return 0;
+                }
                 default:
                     break;
                 }
@@ -515,6 +558,13 @@ namespace fw {
                 if (nm->hwndFrom == st->list && nm->code == LVN_ITEMCHANGED) {
                     update_controls(*st);
                     return 0;
+                }
+                if (nm->hwndFrom == st->list && nm->code == NM_DBLCLK) {
+                    auto *act = reinterpret_cast<NMITEMACTIVATE *>(lParam);
+                    if (act->iItem >= 0) {
+                        show_user_detail(*st, act->iItem);
+                        return 0;
+                    }
                 }
                 break;
             }

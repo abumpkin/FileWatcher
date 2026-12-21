@@ -4,6 +4,7 @@ add_library(fw STATIC
   win_util.cpp
   file_users.cpp
   etw_monitor.cpp
+  detail_dialog.cpp
   users_ui.cpp
   monitor_ui.cpp)
 target_link_libraries(fw PUBLIC fw_flags rstrtmgr tdh advapi32 ntdll

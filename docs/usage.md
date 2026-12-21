@@ -132,7 +132,8 @@ fwcli.exe users "C:\temp\report.xlsx" --gui
 - **刷新(F5)**：重新查询当前路径。查询在后台线程执行，期间按钮与终止操作禁用，状态栏显示「正在查询占用进程…」。
 - **列表**：五列 `PID / 进程 / 服务 / 映像路径 / 命中路径`，单选整行。命中路径在目录查询时可能有多个，以 `; ` 分隔。
 - **终止进程(Del)**：仅在选中列表行时可用。弹出确认框展示 PID、进程名、映像路径并提示数据丢失风险（默认焦点在「否」）；确认后调用 `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess` 结束进程，并提示结果（失败时附系统错误文本）。禁止终止本程序自身。终止完成后自动刷新列表。
-- **右键菜单**：在列表上右键可「终止进程(&K)」/「刷新(&R)」，按当前状态置灰。
+- **双击详情**：双击列表中的任意进程行，弹出只读详情窗口，按行显示 `PID / 进程 / 服务 / 是否服务 / 映像路径 / 命中路径（逐条编号）/ 查询路径`；文本按窗口宽度自动折行、打开时默认不选中任何文字，点「复制全部」把整段文本复制到剪贴板。
+- **右键菜单**：在列表上右键可「查看详情(&D)」/「终止进程(&K)」/「刷新(&R)」，按当前状态置灰。
 - **状态栏**：显示后端、是否执行句柄枚举兜底、进程数、耗时；目录查询额外显示扫描文件数与 `note`。
 - **窗口关闭**：关闭窗口时会取消正在进行的查询并等待后台线程退出，不会遗留挂起线程。
 - 界面使用系统 DPI 缩放与消息字体；未做暗色主题适配。
@@ -187,14 +188,15 @@ TOTAL pid=1234 (tree) creates=2 reads=5 writes=1 renames=0 deletes=1 closes=2 re
 带 `--events` 时，事件明细在统计行之前逐条输出：
 
 ```text
-event ts=133700000000000000 time=2026-12-20T08:00:00.000Z kind=file op=create pid=1234 tid=5678 image=cmd.exe size=0 offset=0 file_object=0xFFFFA10012345678 path=C:\temp\a.txt
-event ts=133700000000000100 time=2026-12-20T08:00:00.000Z kind=file op=write pid=1234 tid=5678 image=cmd.exe size=128 offset=0 file_object=0xFFFFA10012345678 path=C:\temp\a.txt
+event ts=133700000000000000 time=2026-12-20T08:00:00.000Z kind=file op=create pid=1234 tid=5678 image=cmd.exe size=0 offset=0 file_object=0xFFFFA10012345678 file_key=0x0 io_flags=0x0 extra_flags=0x0 info_class=0 extra_information=0x0 create_options=0x4020 share_access=0x7 create_attributes=0x20 path=C:\temp\a.txt
+event ts=133700000000000100 time=2026-12-20T08:00:00.000Z kind=file op=write pid=1234 tid=5678 image=cmd.exe size=128 offset=0 file_object=0xFFFFA10012345678 file_key=0x1234 io_flags=0x18 extra_flags=0x0 info_class=0 extra_information=0x0 create_options=0x0 share_access=0x0 create_attributes=0x0 path=C:\temp\a.txt
 event ts=133700000000000200 time=2026-12-20T08:00:00.001Z kind=process_start pid=5678 parent=1234 image=C:\Windows\System32\ping.exe
 ```
 
 事件字段说明：
 - `ts`：ETW 时间戳（FILETIME，100ns 单位）；`time`：同一时间戳的 UTC ISO-8601 形式（无法换算时显示 `-`）。
 - `kind=file`：`op` 为 `create` / `read` / `write` / `rename` / `delete` / `set_delete` / `close`；`pid` 为发起进程，`tid` 为发起线程；`image` 为该进程映像名；`size` / `offset` 只对 read/write 有值（`IOSize` 与 `ByteOffset`）；`file_object` 是 Kernel-File 事件的 `FileObject` 句柄值（十六进制，用于把 Read/Write/Close 关联回 Create 的路径）；`path` 是通过 `FileObject` 关联到的路径（没看到对应 Create 时为空）。
+- 其余字段只在对应事件类型上有值，其他类型为 `0`：`file_key`（除 create 外的 FileKey 十六进制值）、`io_flags` / `extra_flags`（read/write 的 `IOFlags` / `ExtraFlags`）、`info_class` / `extra_information`（set_delete / rename / delete 的 `InfoClass` / `ExtraInformation`）、`create_options` / `share_access` / `create_attributes`（create 的 `CreateOptions` / `ShareAccess` / `CreateAttributes`）。
 - `kind=process_start`：`pid` 是新进程，`parent` 是父进程 PID，`image` 是映像路径（只有父进程已在被监控树内的新进程才会输出）。
 
 - 第一行：`root_pid`、实际生效的 `duration_ms`、`events_seen`（ETW 会话收到的全部事件记录数，是全系统范围内收到的记录，不只是目标进程的）、参与统计的进程数 `processes`。
@@ -220,7 +222,7 @@ JSON 输出：
 
 - `processes` 按 PID 升序；每个进程的 `paths` 是该进程触及过的完整去重路径列表（UTF-8 字符串）。
 - `tree_total` 是根进程及其全部后代计数之和（包含根进程自己）。
-- 单次模式加 `--events` 时，JSON 顶层多一个 `events` 数组，每项是一个事件对象（字段与下文「事件字段」一致：`kind`、`timestamp`、`time`、`pid`、`thread_id`/`parent_pid`、`image`、`op`/`size`/`offset`/`file_object`/`path`）。
+- 单次模式加 `--events` 时，JSON 顶层多一个 `events` 数组，每项是一个事件对象（字段与下文「事件字段」一致：`kind`、`timestamp`、`time`、`pid`、`thread_id`/`parent_pid`、`image`、`op`/`size`/`offset`、`file_object`、`file_key`、`io_flags`、`extra_flags`、`info_class`、`extra_information`、`create_options`、`share_access`、`create_attributes`、`path`）。
 - 持续模式加 `--events` 时，每条事件单独输出一行 `{"type":"event","kind":...,...}`。
 
 事件字段：
@@ -237,6 +239,10 @@ JSON 输出：
 | `image` | 进程映像名/路径 |
 | `size` / `offset` | 仅 read/write：`IOSize` 与 `ByteOffset`，其他操作 `0` |
 | `file_object` | 仅 `file`：Kernel-File 事件的 `FileObject` 句柄值（十六进制字符串，如 `"0xFFFFA10012345678"`） |
+| `file_key` | 仅 `file` 且非 create：Kernel-File 的 `FileKey`（十六进制字符串） |
+| `io_flags` / `extra_flags` | 仅 read/write：`IOFlags` 与 `ExtraFlags`（十六进制字符串） |
+| `info_class` / `extra_information` | 仅 set_delete / rename / delete：`InfoClass`（数值）与 `ExtraInformation`（十六进制字符串） |
+| `create_options` / `share_access` / `create_attributes` | 仅 create：`CreateOptions` / `ShareAccess` / `CreateAttributes`（十六进制字符串） |
 | `path` | 文件路径（`process_start` 时为映像路径）；未关联到路径时为空串 |
 
 ### 进程树与归因规则
@@ -279,9 +285,9 @@ fwcli.exe monitor --pid 1234 --no-children --gui
 | 状态：监控中 | PID：1234 | 耗时：1200 ms | 进程：3 | 事件：1869 | 创建 42 读取 15 …    |
 +---------------------------------------------------------------------------------------+
 | [ 事件 (1869) ] [ 路径 (422) ]                                                        |
-| 时间                    | 类型 | 操作   | PID  | 线程/父PID | 文件句柄 | 进程      | 大小 | 偏移 | 路径 |
-| 2026-12-20 15:54:47.855 | 文件 | 读取   | 1234 | 8400       | 0xFFFF.. | powershell| 752  | 0    | C:\... |
-| 2026-12-20 15:54:47.900 | 进程 | 启动   | 5678 | 父 1234    | -        | ping.exe  | -    | -    | C:\... |
+| 时间 | 类型 | 操作 | PID | 线程/父PID | 文件句柄 | 文件键 | 进程 | 大小 | 偏移 | IO标志 | Extra标志 | 信息类 | 附加信息 | 创建选项 | 共享 | 属性 | 路径 | 说明 |
+| 2026-12-20 15:54:47.855 | 文件 | 读取 | 1234 | 8400 | 0xFFFF.. | 0x1234 | powershell | 752 | 0 | 0x18 BUFFERED_IO\|... | 0x0 | - | - | - | - | - | C:\... | - |
+| 2026-12-20 15:54:47.900 | 进程 | 启动 | 5678 | 父 1234 | - | - | ping.exe | - | - | - | - | - | - | - | - | - | C:\... | - |
 +---------------------------------------------------------------------------------------+
 | [ 路径 (422) ] 选项卡内容：PID | 进程 | 路径                                              |
 | 1234 | powershell.exe | C:\Windows\System32\...                                           |
@@ -292,10 +298,11 @@ fwcli.exe monitor --pid 1234 --no-children --gui
 
 - **顶部控制栏**：PID 输入框（仅允许数字）、「包含子进程」复选框（对应 `--no-children` 的反向，默认勾选）、「开始监控」「停止监控」按钮、「自动滚动事件」复选框（默认勾选）、状态栏。监控进行中 PID 输入框与「包含子进程」被禁用，只能点「停止监控」。
 - **启动方式**：带 `--pid` 打开时窗口建立后自动开始监控；不带 PID 时等待用户输入 PID 并点击「开始监控」。带 `--duration <ms>` 时开始监控后经过该毫秒数自动停止，状态栏与标题随之更新。
-- **事件选项卡**：实时展示 `monitor_event` 明细，列为 `时间 / 类型 / 操作 / PID / 线程(父PID) / 文件句柄 / 进程 / 大小 / 偏移 / 路径`。`进程启动` 事件在「线程/父PID」列显示 `父 <pid>`，文件句柄显示 `-`，大小/偏移为空；文件操作显示 Kernel-File 的 `FileObject` 十六进制句柄；读取/写入显示字节数与偏移。时间按本地时间显示，带毫秒。
+- **事件选项卡**：实时展示 `monitor_event` 明细，共 19 列：`时间 / 类型 / 操作 / PID / 线程(父PID) / 文件句柄 / 文件键 / 进程 / 大小 / 偏移 / IO标志 / Extra标志 / 信息类 / 附加信息 / 创建选项 / 共享 / 属性 / 路径 / 说明`。`进程启动` 事件在「线程/父PID」列显示 `父 <pid>`，文件句柄显示 `-`，大小/偏移为空；文件操作显示 Kernel-File 的 `FileObject` 十六进制句柄；读取/写入显示字节数、偏移与 `IOFlags`；`create` 显示 `CreateOptions` / `ShareAccess` / `CreateAttributes`（按位解码出标志名，如 `0x4020 OPEN_REPARSE_POINT|...`）；`set_delete`/`rename`/`delete` 显示 `InfoClass`（带 `File*Information` 名称）与 `ExtraInformation`。时间按本地时间显示，带毫秒。
+- **「说明」列**：`路径` 为空时解释原因——Kernel-File 的 read/write/close/set_delete 等事件不带文件名，路径靠 `FileObject` 与监控期间看到的 Create/Rename/Delete 事件关联；若对应句柄在监控开始前就已打开（没看到 Create），就会给出「路径未知：句柄在监控开始前已打开…」之类的说明；路径能关联到时该列为 `-`。
 - **路径选项卡**：按进程汇总去重后的路径（来自 `monitor_report.processes[].paths`），列为 `PID / 进程 / 路径`，随每次 200ms 刷新同步更新。
 - **路径列宽度**：事件与路径两个列表的「路径」列会按当前内容用 `GetTextExtentPoint32W` 实测像素宽度自动撑开（上限 30000 px），超出屏幕时通过横向滚动条查看；列表本身不截断文本（Windows 公共控件 ListView 没有 259 字符限制，之前看到的截断只是固定列宽裁剪）。
-- **双击详情**：双击事件或路径列表中的任意行，弹出只读详情窗口（等宽上下文：事件显示时间、FILETIME、类型、操作、PID、线程/父PID、文件句柄、映像名、大小、偏移、路径；路径行显示 PID、进程、路径），点「复制全部」把整段文本复制到剪贴板。
+- **双击详情**：双击事件或路径列表中的任意行，弹出只读详情窗口（事件按行显示时间、FILETIME、类型、操作、PID、线程/父PID、文件句柄、文件键、映像名、大小、偏移、IO标志、扩展标志、信息类、附加信息、创建选项、共享访问、创建属性、路径，路径为空时追加「路径说明」；路径行显示 PID、进程、路径）。详情文本按窗口宽度自动折行、打开时默认不选中任何文字，点「复制全部」把整段文本复制到剪贴板。
 - **选项卡标题**：分别显示 `事件 (<累计收到事件数>)` 与 `路径 (<路径行数>)`；事件列表在 UI 侧最多保留最近 5000 条（超出时从头部裁剪，避免长时间运行内存膨胀）。
 - **刷新机制**：UI 线程用 `WM_TIMER`（200ms）调用 `monitor_session::drain_events()` 追加新事件、`snapshot()` 更新路径与状态栏；不另起线程，ETW 回调线程只写会话内部队列。详情框打开期间主窗口定时器仍会继续刷新。
 - **停止与关闭**：点击「停止监控」或关闭窗口都会先排空事件再调用 `monitor_session::stop()` 停掉 ETW 会话并刷新最终统计；启动失败（缺少管理员权限、PID 不存在等）弹出错误框并在状态栏显示原因。

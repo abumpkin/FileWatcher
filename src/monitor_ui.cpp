@@ -1,5 +1,6 @@
 #include "monitor_ui.hpp"
 
+#include "detail_dialog.hpp"
 #include "etw_monitor.hpp"
 
 #include <Windows.h>
@@ -9,7 +10,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <format>
 #include <optional>
 #include <string>
@@ -30,7 +30,6 @@ namespace fw {
             IDC_TABS,
             IDC_EVENTS_LIST,
             IDC_PATHS_LIST,
-            IDC_DETAIL_EDIT = 2011,
         };
 
         constexpr UINT_PTR kRefreshTimer = 1;
@@ -902,170 +901,6 @@ namespace fw {
                 row.path.empty() ? std::wstring(L"-") : row.path);
         }
 
-        struct detail_dialog_state {
-            HWND hwnd = nullptr;
-            HWND edit = nullptr;
-            HWND copy = nullptr;
-            HWND close = nullptr;
-            HFONT font = nullptr;
-            UINT dpi = 96;
-            std::wstring text;
-        };
-
-        int detail_scale(const detail_dialog_state &d, int value) {
-            return ::MulDiv(value, static_cast<int>(d.dpi), 96);
-        }
-
-        void layout_detail_dialog(
-            detail_dialog_state &d, int width, int height) {
-            const int margin = detail_scale(d, 12);
-            const int gap = detail_scale(d, 8);
-            const int btn_w = detail_scale(d, 96);
-            const int btn_h = detail_scale(d, 28);
-            const int btn_y = height - margin - btn_h;
-            ::MoveWindow(d.edit, margin, margin, width - margin * 2,
-                btn_y - gap - margin, TRUE);
-            ::MoveWindow(
-                d.close, width - margin - btn_w, btn_y, btn_w, btn_h, TRUE);
-            ::MoveWindow(d.copy, width - margin - btn_w * 2 - gap, btn_y, btn_w,
-                btn_h, TRUE);
-        }
-
-        bool copy_to_clipboard(HWND owner, const std::wstring &text) {
-            if (!::OpenClipboard(owner)) return false;
-            ::EmptyClipboard();
-            bool ok = false;
-            const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-            HGLOBAL mem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if (mem != nullptr) {
-                void *dst = ::GlobalLock(mem);
-                if (dst != nullptr) {
-                    std::memcpy(dst, text.c_str(), bytes);
-                    ::GlobalUnlock(mem);
-                    if (::SetClipboardData(CF_UNICODETEXT, mem) != nullptr) {
-                        mem = nullptr; // 所有权交给剪贴板
-                        ok = true;
-                    }
-                }
-                if (mem != nullptr) ::GlobalFree(mem);
-            }
-            ::CloseClipboard();
-            return ok;
-        }
-
-        LRESULT CALLBACK detail_wnd_proc(
-            HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-            auto *d = reinterpret_cast<detail_dialog_state *>(
-                ::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-            switch (msg) {
-            case WM_NCCREATE: {
-                auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
-                auto *state =
-                    static_cast<detail_dialog_state *>(cs->lpCreateParams);
-                if (state != nullptr) {
-                    ::SetWindowLongPtrW(
-                        hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
-                    state->hwnd = hwnd;
-                }
-                return TRUE;
-            }
-            case WM_CREATE: {
-                auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
-                auto *state =
-                    static_cast<detail_dialog_state *>(cs->lpCreateParams);
-                if (state == nullptr) return -1;
-                HINSTANCE inst = cs->hInstance;
-                state->edit = make_child(hwnd, L"EDIT", state->text.c_str(),
-                    WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
-                        ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
-                        ES_NOHIDESEL,
-                    WS_EX_CLIENTEDGE, IDC_DETAIL_EDIT, inst);
-                state->copy = make_child(hwnd, L"BUTTON", L"复制全部",
-                    WS_TABSTOP | BS_DEFPUSHBUTTON, 0, IDOK, inst);
-                state->close = make_child(hwnd, L"BUTTON", L"关闭",
-                    WS_TABSTOP | BS_PUSHBUTTON, 0, IDCANCEL, inst);
-                if (state->font != nullptr) {
-                    HWND controls[] = {state->edit, state->copy, state->close};
-                    for (HWND c : controls) {
-                        ::SendMessageW(c, WM_SETFONT,
-                            reinterpret_cast<WPARAM>(state->font), TRUE);
-                    }
-                }
-                RECT rc{};
-                ::GetClientRect(hwnd, &rc);
-                layout_detail_dialog(*state, rc.right, rc.bottom);
-                return 0;
-            }
-            case WM_SIZE:
-                if (d != nullptr)
-                    layout_detail_dialog(*d, LOWORD(lParam), HIWORD(lParam));
-                return 0;
-            case WM_COMMAND: {
-                if (d == nullptr) break;
-                const int id = LOWORD(wParam);
-                if (id == IDOK) {
-                    ::SetWindowTextW(d->copy, copy_to_clipboard(hwnd, d->text)
-                                                  ? L"已复制"
-                                                  : L"复制失败");
-                    return 0;
-                }
-                if (id == IDCANCEL) {
-                    ::DestroyWindow(hwnd);
-                    return 0;
-                }
-                break;
-            }
-            case WM_CLOSE:
-                ::DestroyWindow(hwnd);
-                return 0;
-            default:
-                break;
-            }
-            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
-        void show_detail_dialog(
-            ui_state &owner, const std::wstring &title, std::wstring text) {
-            detail_dialog_state dlg;
-            dlg.font = owner.font;
-            dlg.dpi = owner.dpi;
-            dlg.text = std::move(text);
-            const int w = scale(owner, 620);
-            const int h = scale(owner, 430);
-            RECT owner_rect{};
-            ::GetWindowRect(owner.hwnd, &owner_rect);
-            const int x = owner_rect.left +
-                          ((owner_rect.right - owner_rect.left) - w) / 2;
-            const int y =
-                owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
-            dlg.hwnd = ::CreateWindowExW(
-                WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"FwMonitorDetail",
-                title.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h,
-                owner.hwnd, nullptr, ::GetModuleHandleW(nullptr), &dlg);
-            if (dlg.hwnd == nullptr) return;
-            ::EnableWindow(owner.hwnd, FALSE);
-            ::ShowWindow(dlg.hwnd, SW_SHOW);
-            ::SetForegroundWindow(dlg.hwnd);
-            ::SetFocus(dlg.edit);
-            ::SendMessageW(dlg.edit, EM_SETSEL, 0, -1);
-            bool got_quit = false;
-            MSG msg{};
-            while (::IsWindow(dlg.hwnd)) {
-                const BOOL r = ::GetMessageW(&msg, nullptr, 0, 0);
-                if (r <= 0) {
-                    got_quit = r == 0;
-                    break;
-                }
-                if (!::IsDialogMessageW(dlg.hwnd, &msg)) {
-                    ::TranslateMessage(&msg);
-                    ::DispatchMessageW(&msg);
-                }
-            }
-            ::EnableWindow(owner.hwnd, TRUE);
-            ::SetForegroundWindow(owner.hwnd);
-            if (got_quit) ::PostQuitMessage(static_cast<int>(msg.wParam));
-        }
-
         LRESULT CALLBACK monitor_wnd_proc(
             HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             auto *st = reinterpret_cast<ui_state *>(
@@ -1231,13 +1066,15 @@ namespace fw {
                         const size_t index = static_cast<size_t>(act->iItem);
                         if (nm->hwndFrom == st->events_list &&
                             index < st->events.size()) {
-                            show_detail_dialog(*st, L"事件详情",
+                            show_text_detail_dialog(st->hwnd, st->font, st->dpi,
+                                L"事件详情",
                                 event_detail_text(st->events[index]));
                             return 0;
                         }
                         if (nm->hwndFrom == st->paths_list &&
                             index < st->path_rows.size()) {
-                            show_detail_dialog(*st, L"路径详情",
+                            show_text_detail_dialog(st->hwnd, st->font, st->dpi,
+                                L"路径详情",
                                 path_detail_text(st->path_rows[index]));
                             return 0;
                         }
@@ -1290,19 +1127,6 @@ namespace fw {
             reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_BTNFACE + 1));
         wc.lpszClassName = L"FwMonitorInterface";
         if (::RegisterClassExW(&wc) == 0 &&
-            ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            if (SUCCEEDED(co)) ::CoUninitialize();
-            return 1;
-        }
-        WNDCLASSEXW detail_class{};
-        detail_class.cbSize = sizeof(detail_class);
-        detail_class.lpfnWndProc = detail_wnd_proc;
-        detail_class.hInstance = wc.hInstance;
-        detail_class.hCursor = wc.hCursor;
-        detail_class.hbrBackground =
-            reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_BTNFACE + 1));
-        detail_class.lpszClassName = L"FwMonitorDetail";
-        if (::RegisterClassExW(&detail_class) == 0 &&
             ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
             if (SUCCEEDED(co)) ::CoUninitialize();
             return 1;
