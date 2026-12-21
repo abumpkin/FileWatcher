@@ -58,12 +58,21 @@ namespace fw {
         file_op_kind op = file_op_kind::create; // file_op 时有效
         std::uint64_t timestamp = 0;            // FILETIME（UTC，100ns）
         std::uint32_t pid = 0;
-        std::uint32_t parent_pid = 0; // 仅 process_start
-        std::uint32_t thread_id = 0;  // 发起操作的线程
-        std::wstring image_name;      // 所属进程映像名
-        std::wstring path;            // 文件路径或进程映像路径
-        std::uint64_t size = 0;       // read/write 的 IOSize
-        std::uint64_t offset = 0;     // read/write 的 ByteOffset
+        std::uint32_t parent_pid = 0;  // 仅 process_start
+        std::uint32_t thread_id = 0;   // 发起操作的线程
+        std::wstring image_name;       // 所属进程映像名
+        std::wstring path;             // 文件路径或进程映像路径
+        std::uint64_t file_object = 0; // 仅 file_op：Kernel-File 的 FileObject
+        std::uint64_t file_key = 0;    // 仅 file_op：Kernel-File 的 FileKey
+        std::uint64_t extra_information = 0; // SetDelete/DeletePath/RenamePath
+        std::uint32_t io_flags = 0;          // read/write 的 IOFlags
+        std::uint32_t extra_flags = 0;       // read/write 的 ExtraFlags（v1）
+        std::uint32_t info_class = 0;        // SetDelete/DeletePath/RenamePath
+        std::uint32_t create_options = 0;    // create 的 CreateOptions
+        std::uint32_t create_attributes = 0; // create 的 CreateAttributes
+        std::uint32_t share_access = 0;      // create 的 ShareAccess
+        std::uint64_t size = 0;              // read/write 的 IOSize
+        std::uint64_t offset = 0;            // read/write 的 ByteOffset
     };
 
     struct process_file_stats {
@@ -114,13 +123,13 @@ namespace fw {
             }
 
             // 该进程已记录的某 FileObject 对应的路径；未知返回空串。
+            // FileObject 是内核对象指针，系统范围内唯一（句柄继承/复制后
+            // 多个进程共用同一个值），所以映射按 FileObject 全局保存。
             [[nodiscard]] std::wstring path_for(
                 std::uint32_t pid, std::uint64_t file_object) const {
-                const auto it = procs_.find(pid);
-                if (it == procs_.end()) return {};
-                const auto oit = it->second.open_files.find(file_object);
-                return oit == it->second.open_files.end() ? std::wstring{}
-                                                          : oit->second;
+                if (!procs_.contains(pid)) return {};
+                const auto oit = open_files_.find(file_object);
+                return oit == open_files_.end() ? std::wstring{} : oit->second;
             }
 
             // 用监控开始时的一次性进程快照，按父链闭包补齐目标进程的后代。
@@ -198,7 +207,7 @@ namespace fw {
                 if (n == nullptr) return;
                 ++n->counts.creates;
                 if (!path.empty()) {
-                    n->open_files[file_object] = path;
+                    open_files_[file_object] = path;
                     n->paths.insert(path);
                 }
             }
@@ -209,8 +218,8 @@ namespace fw {
                 if (n == nullptr) return;
                 ++n->counts.reads;
                 n->counts.read_bytes += size;
-                const auto it = n->open_files.find(file_object);
-                if (it != n->open_files.end()) n->paths.insert(it->second);
+                const auto it = open_files_.find(file_object);
+                if (it != open_files_.end()) n->paths.insert(it->second);
             }
 
             void on_write(std::uint32_t pid, std::uint64_t file_object,
@@ -219,8 +228,8 @@ namespace fw {
                 if (n == nullptr) return;
                 ++n->counts.writes;
                 n->counts.write_bytes += size;
-                const auto it = n->open_files.find(file_object);
-                if (it != n->open_files.end()) n->paths.insert(it->second);
+                const auto it = open_files_.find(file_object);
+                if (it != open_files_.end()) n->paths.insert(it->second);
             }
 
             void on_rename(std::uint32_t pid, std::uint64_t file_object,
@@ -229,7 +238,7 @@ namespace fw {
                 if (n == nullptr) return;
                 ++n->counts.renames;
                 if (!new_path.empty()) {
-                    n->open_files[file_object] = new_path;
+                    open_files_[file_object] = new_path;
                     n->paths.insert(new_path);
                 }
             }
@@ -240,12 +249,12 @@ namespace fw {
                 if (n == nullptr) return;
                 ++n->counts.deletes;
                 if (!path.empty()) {
-                    n->open_files[file_object] = path;
+                    open_files_[file_object] = path;
                     n->paths.insert(path);
                 }
                 else {
-                    const auto it = n->open_files.find(file_object);
-                    if (it != n->open_files.end()) n->paths.insert(it->second);
+                    const auto it = open_files_.find(file_object);
+                    if (it != open_files_.end()) n->paths.insert(it->second);
                 }
             }
 
@@ -253,7 +262,7 @@ namespace fw {
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.closes;
-                n->open_files.erase(file_object);
+                open_files_.erase(file_object);
             }
 
             std::uint64_t events_seen = 0;
@@ -288,7 +297,6 @@ namespace fw {
                 std::wstring image_name;
                 file_op_counts counts;
                 std::set<std::wstring> paths;
-                std::unordered_map<std::uint64_t, std::wstring> open_files;
             };
 
             node *find_node(std::uint32_t pid) {
@@ -300,6 +308,8 @@ namespace fw {
             bool track_children_ = true;
             std::unordered_map<std::uint32_t, node> procs_;
             std::vector<snapshot_entry> pending_;
+            // FileObject 全局映射：Create 时写入，Close 时删除，用于还原路径。
+            std::unordered_map<std::uint64_t, std::wstring> open_files_;
         };
 
     } // namespace detail

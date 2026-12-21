@@ -206,6 +206,14 @@ namespace fw {
                 ev.thread_id = rec.EventHeader.ThreadId;
                 ev.image_name = core.state.image_for(pid);
                 std::uint64_t file_object = 0;
+                std::uint64_t file_key = 0;
+                std::uint64_t extra_information = 0;
+                std::uint32_t io_flags = 0;
+                std::uint32_t extra_flags = 0;
+                std::uint32_t info_class = 0;
+                std::uint32_t create_options = 0;
+                std::uint32_t create_attributes = 0;
+                std::uint32_t share_access = 0;
                 std::wstring path;
                 switch (id) {
                 case 12: // Create
@@ -213,6 +221,9 @@ namespace fw {
                     if (!read_u64(rec, L"FileObject", file_object) ||
                         !read_wstr(rec, L"FileName", path))
                         return;
+                    read_u32(rec, L"CreateOptions", create_options);
+                    read_u32(rec, L"CreateAttributes", create_attributes);
+                    read_u32(rec, L"ShareAccess", share_access);
                     path = nt_to_dos_path(path);
                     core.state.on_create(pid, file_object, path);
                     ev.op = file_op_kind::create;
@@ -225,6 +236,9 @@ namespace fw {
                         !read_u32(rec, L"IOSize", size))
                         return;
                     read_u64(rec, L"ByteOffset", offset);
+                    read_u64(rec, L"FileKey", file_key);
+                    read_u32(rec, L"IOFlags", io_flags);
+                    read_u32(rec, L"ExtraFlags", extra_flags);
                     ev.path = core.state.path_for(pid, file_object);
                     core.state.on_read(pid, file_object, size);
                     ev.op = file_op_kind::read;
@@ -239,6 +253,9 @@ namespace fw {
                         !read_u32(rec, L"IOSize", size))
                         return;
                     read_u64(rec, L"ByteOffset", offset);
+                    read_u64(rec, L"FileKey", file_key);
+                    read_u32(rec, L"IOFlags", io_flags);
+                    read_u32(rec, L"ExtraFlags", extra_flags);
                     ev.path = core.state.path_for(pid, file_object);
                     core.state.on_write(pid, file_object, size);
                     ev.op = file_op_kind::write;
@@ -248,6 +265,7 @@ namespace fw {
                 }
                 case 14: // Close
                     if (!read_u64(rec, L"FileObject", file_object)) return;
+                    read_u64(rec, L"FileKey", file_key);
                     ev.path = core.state.path_for(pid, file_object);
                     core.state.on_close(pid, file_object);
                     ev.op = file_op_kind::close;
@@ -257,6 +275,9 @@ namespace fw {
                     if (!read_u64(rec, L"FileObject", file_object) ||
                         !read_wstr(rec, L"FilePath", path))
                         return;
+                    read_u64(rec, L"FileKey", file_key);
+                    read_u64(rec, L"ExtraInformation", extra_information);
+                    read_u32(rec, L"InfoClass", info_class);
                     path = nt_to_dos_path(path);
                     if (id == 26) {
                         core.state.on_delete(pid, file_object, path);
@@ -270,6 +291,9 @@ namespace fw {
                     break;
                 case 18: // SetDelete
                     if (!read_u64(rec, L"FileObject", file_object)) return;
+                    read_u64(rec, L"FileKey", file_key);
+                    read_u64(rec, L"ExtraInformation", extra_information);
+                    read_u32(rec, L"InfoClass", info_class);
                     ev.path = core.state.path_for(pid, file_object);
                     core.state.on_delete(pid, file_object, {});
                     ev.op = file_op_kind::set_delete;
@@ -277,6 +301,15 @@ namespace fw {
                 default:
                     return;
                 }
+                ev.file_object = file_object;
+                ev.file_key = file_key;
+                ev.extra_information = extra_information;
+                ev.io_flags = io_flags;
+                ev.extra_flags = extra_flags;
+                ev.info_class = info_class;
+                ev.create_options = create_options;
+                ev.create_attributes = create_attributes;
+                ev.share_access = share_access;
                 core.push_event(std::move(ev));
             }
 

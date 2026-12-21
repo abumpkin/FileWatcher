@@ -3,8 +3,9 @@
 监听文件系统变化并作出响应。
 
 > 状态：技术栈已定 —— C++23 / MSVC / CMake，只做 Windows。已有两个功能：
-> 查询某个文件正被哪些进程使用（`fwcli users <文件>`），以及按进程树监控文件操作
-> （`fwcli monitor --pid <pid>`，ETW 需要管理员权限，`fwcli` 以管理员清单构建，启动会弹 UAC）。`watcher.*` 仍是占位实现。
+> 查询某个文件或文件夹正被哪些进程使用（`fwcli users <文件|目录>`，支持文本 / JSON /
+> `--interface` Win32 图形界面并终止占用进程），以及按进程树监控文件操作
+> （`fwcli monitor --pid <pid>`，支持 `--interface` Win32 图形界面，ETW 需要管理员权限，`fwcli` 以管理员清单构建，启动会弹 UAC）。`watcher.*` 仍是占位实现。
 > 构建与测试命令见 `CLAUDE.md` 的「常用命令」。
 
 ## Claude Code 配置

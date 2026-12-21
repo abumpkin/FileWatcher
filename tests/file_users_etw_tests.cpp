@@ -159,6 +159,43 @@ namespace {
         check(!fw::find_file_users((dir / "nope.txt").wstring()).has_value(),
             "missing path returns unexpected");
 
+        // 目录查询（非管理员走 Restart Manager 批量扫描目录内文件）
+        {
+            const fs::path nested = dir / "sub";
+            fs::create_directories(nested, ec);
+            const fs::path inner = nested / "inner.txt";
+            {
+                std::ofstream ofs(inner);
+                ofs << "y";
+            }
+            HANDLE h2 = ::CreateFileW(inner.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            auto dir_res = fw::find_path_users(dir.wstring());
+            check(dir_res.has_value(), "find_path_users on directory");
+            if (dir_res) {
+                check(dir_res->is_directory, "directory flag set");
+                check(has_pid(dir_res->users, ::GetCurrentProcessId()),
+                    "directory scan reports holder of nested file");
+                check(dir_res->files_scanned >= 2,
+                    "directory scan enumerated contained files");
+            }
+            if (h2 != INVALID_HANDLE_VALUE) ::CloseHandle(h2);
+
+            // 文件查询同样走 find_path_users
+            auto file_res = fw::find_path_users(file.wstring());
+            check(file_res.has_value() && !file_res->is_directory,
+                "find_path_users on file");
+
+            // 预置取消标志：必须立即返回 unexpected 而不是做扫描
+            std::atomic<bool> cancel{true};
+            fw::user_query_options opts;
+            opts.cancel = &cancel;
+            auto cancelled = fw::find_path_users(file.wstring(), opts);
+            check(!cancelled.has_value() && cancelled.error() == L"查询已取消",
+                "pre-cancelled query returns unexpected");
+        }
+
         fs::remove_all(dir, ec);
     }
 

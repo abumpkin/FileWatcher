@@ -1,7 +1,8 @@
 #include "etw_monitor.hpp"
 #include "file_users.hpp"
+#include "monitor_ui.hpp"
+#include "users_ui.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -13,8 +14,8 @@
 #include <windows.h>
 
 // 命令行入口：
-//   fwcli users <文件路径> [--json]
-//   fwcli monitor --pid <pid> [options]
+//   fwcli users [<文件或目录路径>] [--json | --interface]
+//   fwcli monitor [--pid <pid>] [options] [--interface]
 //
 // 打印边界仍然只用窄格式串（MSVC <print> 没有宽 format_string 重载），
 // 库内部错误串是宽字符，在这里统一转 UTF-8。
@@ -120,9 +121,15 @@ namespace {
     int print_usage() {
         std::println(stderr,
             "usage:\n"
-            "  fwcli users <file> [--json]\n"
-            "  fwcli monitor --pid <pid> [options]\n"
+            "  fwcli users [<file|dir>] [--json | --interface]\n"
+            "  fwcli monitor [--pid <pid>] [options] [--interface]\n"
+            "users options:\n"
+            "  --json                JSON output\n"
+            "  --interface, --gui    open the Win32 window (path optional; "
+            "browse holders and terminate the selected process)\n"
             "monitor options:\n"
+            "  --interface, --gui    open the Win32 window (events and "
+            "paths tabs; --pid optional)\n"
             "  --duration <ms>       one-shot: monitor duration (default 2000; "
             "0=>1000)\n"
             "                       with --follow: stop after ms (default: "
@@ -140,14 +147,26 @@ namespace {
     }
 
     int run_users(const std::vector<std::wstring> &args) {
-        if (args.size() < 3) return print_usage();
-        const std::wstring &path = args[2];
         bool json = false;
-        for (size_t i = 3; i < args.size(); ++i) {
-            if (args[i] == L"--json") json = true;
+        bool use_ui = false;
+        std::wstring path;
+        for (size_t i = 2; i < args.size(); ++i) {
+            const std::wstring &a = args[i];
+            if (a == L"--json")
+                json = true;
+            else if (a == L"--interface" || a == L"--gui")
+                use_ui = true;
+            else if (a.starts_with(L"--"))
+                return print_usage();
+            else if (path.empty())
+                path = a;
+            else
+                return print_usage();
         }
+        if (use_ui) return fw::run_users_interface(path);
+        if (path.empty()) return print_usage();
 
-        auto res = fw::find_file_users(path);
+        auto res = fw::find_path_users(path);
         if (!res) {
             std::println(stderr, "error: {}", to_utf8(res.error()));
             return 1;
@@ -155,31 +174,50 @@ namespace {
         const fw::file_users_result &r = *res;
         if (json) {
             std::print(
-                "{{\"path\":\"{}\",\"backend\":\"{}\",\"handle_fallback\":{},"
+                "{{\"path\":\"{}\",\"type\":\"{}\",\"backend\":\"{}\","
+                "\"handle_fallback\":{},\"is_directory\":{},"
+                "\"files_scanned\":{},\"scan_truncated\":{},\"note\":\"{}\","
                 "\"users\":[",
-                json_escape(to_utf8(path)), backend_name(r.backend),
-                r.handle_fallback_used ? "true" : "false");
+                json_escape(to_utf8(path)),
+                r.is_directory ? "directory" : "file", backend_name(r.backend),
+                r.handle_fallback_used ? "true" : "false",
+                r.is_directory ? "true" : "false", r.files_scanned,
+                r.scan_truncated ? "true" : "false",
+                json_escape(to_utf8(r.note)));
             for (size_t i = 0; i < r.users.size(); ++i) {
                 const auto &u = r.users[i];
                 std::print("{}{{\"pid\":{},\"app\":\"{}\",\"image\":\"{}\","
-                           "\"service\":\"{}\",\"is_service\":{}}}",
+                           "\"service\":\"{}\",\"is_service\":{},\"matched_"
+                           "paths\":[",
                     i == 0 ? "" : ",", u.pid, json_escape(to_utf8(u.app_name)),
                     json_escape(to_utf8(u.image_path)),
                     json_escape(to_utf8(u.service_name)),
                     u.is_service ? "true" : "false");
+                for (size_t j = 0; j < u.matched_paths.size(); ++j) {
+                    std::print("{}\"{}\"", j == 0 ? "" : ",",
+                        json_escape(to_utf8(u.matched_paths[j])));
+                }
+                std::print("]}}");
             }
             std::println("]}}");
         }
         else {
-            std::println("path={} backend={} handle_fallback={}", to_utf8(path),
+            std::println("path={} type={} backend={} handle_fallback={}",
+                to_utf8(path), r.is_directory ? "directory" : "file",
                 backend_name(r.backend),
                 r.handle_fallback_used ? "true" : "false");
+            if (r.is_directory) {
+                std::println("files_scanned={} truncated={}", r.files_scanned,
+                    r.scan_truncated ? "true" : "false");
+            }
             if (!r.note.empty()) std::println("note: {}", to_utf8(r.note));
             for (const auto &u : r.users) {
                 std::println("pid={} app={} service={} image={}", u.pid,
                     to_utf8(u.app_name),
                     u.is_service ? to_utf8(u.service_name) : "-",
                     to_utf8(u.image_path));
+                for (const auto &hit : u.matched_paths)
+                    std::println("  hit: {}", to_utf8(hit));
             }
             std::println("found {} process(es)", r.users.size());
         }
@@ -198,9 +236,15 @@ namespace {
         else {
             std::println(
                 "event ts={} time={} kind=file op={} pid={} tid={} image={} "
-                "size={} offset={} path={}",
+                "size={} offset={} file_object=0x{:X} file_key=0x{:X} "
+                "io_flags=0x{:X} extra_flags=0x{:X} info_class={} "
+                "extra_information=0x{:X} create_options=0x{:X} "
+                "share_access=0x{:X} create_attributes=0x{:X} path={}",
                 e.timestamp, when, op_name(e.op), e.pid, e.thread_id,
-                to_utf8(e.image_name), e.size, e.offset, to_utf8(e.path));
+                to_utf8(e.image_name), e.size, e.offset, e.file_object,
+                e.file_key, e.io_flags, e.extra_flags, e.info_class,
+                e.extra_information, e.create_options, e.share_access,
+                e.create_attributes, to_utf8(e.path));
         }
     }
 
@@ -214,12 +258,20 @@ namespace {
                 json_escape(to_utf8(e.image_name)));
         }
         else {
-            std::print(
-                "\"kind\":\"file\",\"op\":\"{}\",\"timestamp\":{},"
-                "\"time\":\"{}\",\"pid\":{},\"thread_id\":{},"
-                "\"image\":\"{}\",\"size\":{},\"offset\":{},\"path\":\"{}\"",
+            std::print("\"kind\":\"file\",\"op\":\"{}\",\"timestamp\":{},"
+                       "\"time\":\"{}\",\"pid\":{},\"thread_id\":{},"
+                       "\"image\":\"{}\",\"size\":{},\"offset\":{},"
+                       "\"file_object\":\"0x{:X}\",\"file_key\":\"0x{:X}\","
+                       "\"io_flags\":\"0x{:X}\",\"extra_flags\":\"0x{:X}\","
+                       "\"info_class\":{},\"extra_information\":\"0x{:X}\","
+                       "\"create_options\":\"0x{:X}\","
+                       "\"share_access\":\"0x{:X}\","
+                       "\"create_attributes\":\"0x{:X}\",\"path\":\"{}\"",
                 op_name(e.op), e.timestamp, iso, e.pid, e.thread_id,
                 json_escape(to_utf8(e.image_name)), e.size, e.offset,
+                e.file_object, e.file_key, e.io_flags, e.extra_flags,
+                e.info_class, e.extra_information, e.create_options,
+                e.share_access, e.create_attributes,
                 json_escape(to_utf8(e.path)));
         }
     }
@@ -306,6 +358,7 @@ namespace {
         bool show_paths = false;
         bool track_children = true;
         bool json = false;
+        bool use_ui = false;
 
         for (size_t i = 2; i < args.size(); ++i) {
             const std::wstring &a = args[i];
@@ -350,9 +403,20 @@ namespace {
             else if (a == L"--json") {
                 json = true;
             }
+            else if (a == L"--interface" || a == L"--gui") {
+                use_ui = true;
+            }
             else {
                 return print_usage();
             }
+        }
+        if (use_ui) {
+            fw::monitor_ui_options ui;
+            ui.has_pid = has_pid;
+            ui.initial_pid = pid;
+            ui.track_children = track_children;
+            if (has_duration && duration_ms > 0) ui.auto_stop_ms = duration_ms;
+            return fw::run_monitor_interface(ui);
         }
         if (!has_pid) return print_usage();
 

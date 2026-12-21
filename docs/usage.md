@@ -4,8 +4,8 @@
 
 | 子命令 | 作用 |
 |---|---|
-| `users <file>` | 查询某个文件当前正被哪些进程占用 |
-| `monitor --pid <pid>` | 按进程树（目标进程 + 全部子进程）监控文件操作行为，输出逐进程统计与整树汇总 |
+| `users <file\|dir>` | 查询某个文件或文件夹当前正被哪些进程占用；加 `--interface` 打开可视化窗口 |
+| `monitor --pid <pid>` | 按进程树（目标进程 + 全部子进程）监控文件操作行为，输出逐进程统计与整树汇总；加 `--interface` 打开可视化窗口 |
 
 仅支持 Windows x64。`fwcli.exe` 内嵌 UAC 清单（`requireAdministrator`），启动时会请求管理员权限。
 
@@ -43,9 +43,16 @@ scripts\msvc.bat cmake --build build
 ## 用法总览
 
 ```text
-fwcli users <file> [--json]
-fwcli monitor --pid <pid> [options]
+fwcli users [<file|dir>] [--json | --interface]
+fwcli monitor [--pid <pid>] [options] [--interface]
 ```
+
+`users` 选项：
+
+| 参数 | 说明 |
+|---|---|
+| `--json` | 以 JSON 输出查询结果（不加时为文本） |
+| `--interface` / `--gui` | 打开 Win32 桌面窗口，浏览占用进程并可选中终止；路径可省略，省略时不立即查询，等待在界面里选择；与 `--json` 同时传入时以界面为准 |
 
 退出码：
 
@@ -55,7 +62,7 @@ fwcli monitor --pid <pid> [options]
 | `1` | 运行错误（路径不存在、PID 不存在、权限不足等），错误信息输出到 stderr |
 | `2` | 用法错误（缺少参数或参数无法识别），用法提示输出到 stderr |
 
-## `users`：查询文件被哪些进程占用
+## `users`：查询文件 / 文件夹被哪些进程占用
 
 ```bat
 fwcli.exe users "C:\temp\report.xlsx"
@@ -64,14 +71,16 @@ fwcli.exe users "C:\temp\report.xlsx"
 文本输出示例：
 
 ```text
-path=C:\temp\report.xlsx backend=restart_manager handle_fallback=false
+path=C:\temp\report.xlsx type=file backend=restart_manager handle_fallback=false
 pid=1234 app=EXCEL.EXE service=- image=C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
 found 1 process(es)
 ```
 
-- `path`：查询的路径；`backend`：实际使用的后端（`restart_manager` 或 `handle_enumeration`）；`handle_fallback`：是否执行过句柄枚举兜底。
-- 可选 `note: ...` 行：兜底被跳过时的原因，例如 `note: 未以管理员身份运行，跳过句柄枚举兜底`。
+- `path`：查询的路径；`type`：`file` 或 `directory`；`backend`：实际使用的后端（`restart_manager` 或 `handle_enumeration`）；`handle_fallback`：是否执行过句柄枚举兜底。
+- 可选 `note: ...` 行：兜底被跳过、目录扫描受限等说明，例如 `note: 未以管理员身份运行，跳过句柄枚举兜底`。
 - 每个进程一行：`pid`、`app`（应用名）、`service`（服务短名；非服务显示 `-`）、`image`（映像全路径，取不到时为空）。
+- 查询目录时多两行信息：`files_scanned=<文件数> truncated=<true|false>`。
+- 每个进程下方若 `matched_paths` 非空，会逐行输出 `  hit: <路径>`（目录句柄枚举时命中的具体文件/子目录）。
 - 最后一行是找到的进程数。
 
 JSON 输出：
@@ -81,17 +90,53 @@ fwcli.exe users "C:\temp\report.xlsx" --json
 ```
 
 ```json
-{"path":"C:\\temp\\report.xlsx","backend":"restart_manager","handle_fallback":false,"users":[{"pid":1234,"app":"EXCEL.EXE","image":"C:\\Program Files\\Microsoft Office\\root\\Office16\\EXCEL.EXE","service":"","is_service":false}]}
+{"path":"C:\\temp\\report.xlsx","type":"file","backend":"restart_manager","handle_fallback":false,"is_directory":false,"files_scanned":0,"scan_truncated":false,"note":"","users":[{"pid":1234,"app":"EXCEL.EXE","image":"C:\\Program Files\\Microsoft Office\\root\\Office16\\EXCEL.EXE","service":"","is_service":false,"matched_paths":[]}]}
 ```
 
-字段：`pid`、`app`、`image`（可能为空）、`service`（非服务为空字符串）、`is_service`（是否为服务进程）。
+字段：`pid`、`app`、`image`（可能为空）、`service`（非服务为空字符串）、`is_service`（是否为服务进程）、`matched_paths`（该进程命中的具体路径列表，文件查询时为空）。
 
 ### 工作方式与限制
 
-- 主路径是 Restart Manager（`RmStartSession` / `RmRegisterResources` / `RmGetList`），无需管理员权限，能识别打开文件的普通程序与 NT 服务。
-- 主路径失败或查不到任何进程时，会尝试句柄枚举兜底（`NtQuerySystemInformation` + 复制句柄 + 查询对象名）。兜底只会在管理员身份下执行：要遍历全系统句柄（本机实测约 9.7 万条），可能耗时数秒，且只能覆盖有权限打开的进程。非管理员身份会跳过并在 `note` 中说明。
-- 仅支持已存在的文件；路径不存在或不可访问时返回错误；传入目录会报错 `find_file_users 只支持文件，不支持目录: <路径>`。
-- 某文件没有被任何进程打开时，正常输出 `found 0 process(es)`。
+- **文件查询**：主路径是 Restart Manager（`RmStartSession` / `RmRegisterResources` / `RmGetList`），无需管理员权限，能识别打开文件的普通程序与 NT 服务。主路径失败或查不到任何进程时，会尝试句柄枚举兜底（`NtQuerySystemInformation` + 复制句柄 + 查询对象名）。兜底只会在管理员身份下执行：要遍历全系统句柄（本机实测约 9.7 万条），可能耗时数秒，且只能覆盖有权限打开的进程。非管理员身份会跳过并在 `note` 中说明。个别异常磁盘句柄可能让名称查询永久阻塞，因此单次对象名查询放在独立工作线程并设 200ms 超时，超时即跳过该句柄继续扫描。
+- **目录查询（管理员）**：枚举全系统句柄，按目录的 NT 路径前缀匹配目录本身及其下任意文件/子目录，每个进程最多收集 64 条命中路径放入 `matched_paths`。
+- **目录查询（非管理员）**：递归枚举目录内普通文件（不跟进符号链接/联接点），按每批 128 个文件注册进 Restart Manager 扫描，最多扫描 4000 个文件；超出时 `scan_truncated=true` 并在 `note` 中说明。此方式只能发现打开文件的进程，**不含仅打开目录句柄的进程**。
+- `find_path_users` 支持文件与目录；`find_file_users` 仍只接受文件，传入目录报错 `find_file_users 只支持文件，不支持目录: <路径>`。
+- 路径不存在或不可访问时返回错误；某路径没有被任何进程打开时正常输出 `found 0 process(es)`。
+- 查询可被取消（`user_query_options::cancel`）；取消时返回错误 `查询已取消`。
+
+### 图形界面（`--interface` / `--gui`）
+
+```bat
+fwcli.exe users --interface
+fwcli.exe users "C:\temp" --interface
+fwcli.exe users "C:\temp\report.xlsx" --gui
+```
+
+打开一个原生 Win32 窗口，支持文件和文件夹的占用情况展示与进程终止：
+
+```text
++-------------------------------------------------------------------------+
+| 路径: [ C:\temp                                    ] [选择文件...] [选择文件夹...] |
+| [刷新(F5)] [终止进程(Del)]  状态：后端：Restart Manager | 进程数：2 | ...   |
++-------------------------------------------------------------------------+
+| PID   | 进程       | 服务 | 映像路径                 | 命中路径             |
+| 1234  | EXCEL.EXE  | -    | C:\...\EXCEL.EXE         | -                    |
+| 5678  | explorer.exe | -  | C:\Windows\explorer.exe  | C:\temp\a.txt        |
++-------------------------------------------------------------------------+
+```
+
+界面与操作逻辑：
+
+- **无路径启动**：不带路径时窗口照常打开，列表为空，状态栏提示「请选择要查询的文件或文件夹」，路径栏为空，「刷新」与「终止进程」置灰，等待用户选择文件或文件夹；带路径启动时立即开始查询。
+- **路径栏**：只读编辑框显示当前路径；「选择文件...」用标准打开文件对话框，「选择文件夹...」用文件夹选择对话框。选中后立即开始查询。
+- **刷新(F5)**：重新查询当前路径。查询在后台线程执行，期间按钮与终止操作禁用，状态栏显示「正在查询占用进程…」。
+- **列表**：五列 `PID / 进程 / 服务 / 映像路径 / 命中路径`，单选整行。命中路径在目录查询时可能有多个，以 `; ` 分隔。
+- **终止进程(Del)**：仅在选中列表行时可用。弹出确认框展示 PID、进程名、映像路径并提示数据丢失风险（默认焦点在「否」）；确认后调用 `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess` 结束进程，并提示结果（失败时附系统错误文本）。禁止终止本程序自身。终止完成后自动刷新列表。
+- **右键菜单**：在列表上右键可「终止进程(&K)」/「刷新(&R)」，按当前状态置灰。
+- **状态栏**：显示后端、是否执行句柄枚举兜底、进程数、耗时；目录查询额外显示扫描文件数与 `note`。
+- **窗口关闭**：关闭窗口时会取消正在进行的查询并等待后台线程退出，不会遗留挂起线程。
+- 界面使用系统 DPI 缩放与消息字体；未做暗色主题适配。
+- 退出码：关闭窗口正常退出为 `0`；窗口创建失败为 `1`。
 
 ## `monitor`：按进程树监控文件操作
 
@@ -113,14 +158,15 @@ fwcli.exe monitor --pid 1234 --no-children --paths
 
 | 参数 | 说明 |
 |---|---|
-| `--pid <pid>` | 必需。要监控的根进程 PID |
-| `--duration <ms>` | 单次模式：监控时长（毫秒），默认 `2000`，传入 `0` 按 `1000` 处理；持续模式：到时长后自动停止（不配 `--follow` 时不生效；配 `--follow` 且为 `0` 表示不限时长） |
+| `--pid <pid>` | 要监控的根进程 PID；加 `--interface` 时可省略，在窗口里输入 |
+| `--interface` / `--gui` | 打开 Win32 桌面窗口，用「事件」「路径」两个选项卡实时展示；与 `--duration` 同时传入时到时长后自动停止监控，与 `--pid` 同时传入时立即开始监控 |
+| `--duration <ms>` | 单次模式：监控时长（毫秒），默认 `2000`，传入 `0` 按 `1000` 处理；持续模式：到时长后自动停止（不配 `--follow` 时不生效；配 `--follow` 且为 `0` 表示不限时长）；`--interface` 下作用于自动停止计时 |
 | `--follow` / `--continuous` | 持续模式：一直监控直到 `Ctrl+C` 或 `--duration` 到期 |
 | `--interval <ms>` | 持续模式下的快照输出间隔，默认 `1000`；`0` 表示不打印周期快照，只在最终输出一次 |
 | `--events` | 输出事件明细（每条 Create/Read/Write/Rename/Delete/Close 与进程启动事件） |
 | `--paths` | 文本输出中在每个进程的行下列出它触及的全部去重路径 |
 | `--no-children` | 只监控目标进程本身，不纳入子进程（整树模式是默认行为） |
-| `--json` | 输出 JSON；持续模式下为 NDJSON（每行一个 JSON 对象，带 `type` 字段） |
+| `--json` | 输出 JSON；持续模式下为 NDJSON（每行一个 JSON 对象，带 `type` 字段）；`--interface` 下忽略 |
 
 单次模式下：监控期间持续采集，到期后停止 ETW 会话并输出完整统计。
 持续模式下（`--follow`）：
@@ -141,14 +187,14 @@ TOTAL pid=1234 (tree) creates=2 reads=5 writes=1 renames=0 deletes=1 closes=2 re
 带 `--events` 时，事件明细在统计行之前逐条输出：
 
 ```text
-event ts=133700000000000000 time=2026-12-20T08:00:00.000Z kind=file op=create pid=1234 tid=5678 image=cmd.exe size=0 offset=0 path=C:\temp\a.txt
-event ts=133700000000000100 time=2026-12-20T08:00:00.000Z kind=file op=write pid=1234 tid=5678 image=cmd.exe size=128 offset=0 path=C:\temp\a.txt
+event ts=133700000000000000 time=2026-12-20T08:00:00.000Z kind=file op=create pid=1234 tid=5678 image=cmd.exe size=0 offset=0 file_object=0xFFFFA10012345678 path=C:\temp\a.txt
+event ts=133700000000000100 time=2026-12-20T08:00:00.000Z kind=file op=write pid=1234 tid=5678 image=cmd.exe size=128 offset=0 file_object=0xFFFFA10012345678 path=C:\temp\a.txt
 event ts=133700000000000200 time=2026-12-20T08:00:00.001Z kind=process_start pid=5678 parent=1234 image=C:\Windows\System32\ping.exe
 ```
 
 事件字段说明：
 - `ts`：ETW 时间戳（FILETIME，100ns 单位）；`time`：同一时间戳的 UTC ISO-8601 形式（无法换算时显示 `-`）。
-- `kind=file`：`op` 为 `create` / `read` / `write` / `rename` / `delete` / `set_delete` / `close`；`pid` 为发起进程，`tid` 为发起线程；`image` 为该进程映像名；`size` / `offset` 只对 read/write 有值（`IOSize` 与 `ByteOffset`）；`path` 是通过 `FileObject` 关联到的路径（没看到对应 Create 时为空）。
+- `kind=file`：`op` 为 `create` / `read` / `write` / `rename` / `delete` / `set_delete` / `close`；`pid` 为发起进程，`tid` 为发起线程；`image` 为该进程映像名；`size` / `offset` 只对 read/write 有值（`IOSize` 与 `ByteOffset`）；`file_object` 是 Kernel-File 事件的 `FileObject` 句柄值（十六进制，用于把 Read/Write/Close 关联回 Create 的路径）；`path` 是通过 `FileObject` 关联到的路径（没看到对应 Create 时为空）。
 - `kind=process_start`：`pid` 是新进程，`parent` 是父进程 PID，`image` 是映像路径（只有父进程已在被监控树内的新进程才会输出）。
 
 - 第一行：`root_pid`、实际生效的 `duration_ms`、`events_seen`（ETW 会话收到的全部事件记录数，是全系统范围内收到的记录，不只是目标进程的）、参与统计的进程数 `processes`。
@@ -174,7 +220,7 @@ JSON 输出：
 
 - `processes` 按 PID 升序；每个进程的 `paths` 是该进程触及过的完整去重路径列表（UTF-8 字符串）。
 - `tree_total` 是根进程及其全部后代计数之和（包含根进程自己）。
-- 单次模式加 `--events` 时，JSON 顶层多一个 `events` 数组，每项是一个事件对象（字段与下文「事件字段」一致：`kind`、`timestamp`、`time`、`pid`、`thread_id`/`parent_pid`、`image`、`op`/`size`/`offset`/`path`）。
+- 单次模式加 `--events` 时，JSON 顶层多一个 `events` 数组，每项是一个事件对象（字段与下文「事件字段」一致：`kind`、`timestamp`、`time`、`pid`、`thread_id`/`parent_pid`、`image`、`op`/`size`/`offset`/`file_object`/`path`）。
 - 持续模式加 `--events` 时，每条事件单独输出一行 `{"type":"event","kind":...,...}`。
 
 事件字段：
@@ -190,6 +236,7 @@ JSON 输出：
 | `parent_pid` | 仅 `process_start`：父进程 PID |
 | `image` | 进程映像名/路径 |
 | `size` / `offset` | 仅 read/write：`IOSize` 与 `ByteOffset`，其他操作 `0` |
+| `file_object` | 仅 `file`：Kernel-File 事件的 `FileObject` 句柄值（十六进制字符串，如 `"0xFFFFA10012345678"`） |
 | `path` | 文件路径（`process_start` 时为映像路径）；未关联到路径时为空串 |
 
 ### 进程树与归因规则
@@ -211,6 +258,49 @@ error: StartTraceW 失败: err=5 —— 启用内核 ETW 会话需要管理员�
 
 （或在启用 Provider 阶段：`error: EnableTraceEx2 失败: file=5 process=5 —— 启用内核 ETW Provider 需要管理员权限，请以管理员身份运行`）
 
+### 图形界面（`--interface` / `--gui`）
+
+```bat
+:: 不带 PID 打开窗口，在界面里输入 PID 后点击「开始监控」
+fwcli.exe monitor --interface
+
+:: 带 PID 打开窗口并立即开始监控；到 5000ms 后自动停止
+fwcli.exe monitor --pid 1234 --duration 5000 --interface
+
+:: 只监控目标进程本身（不纳入子进程）
+fwcli.exe monitor --pid 1234 --no-children --gui
+```
+
+打开一个原生 Win32 窗口，使用多选项卡分离展示事件明细与路径：
+
+```text
++---------------------------------------------------------------------------------------+
+| PID：[ 1234    ]  [x]包含子进程  [开始监控] [停止监控]        [x]自动滚动事件        |
+| 状态：监控中 | PID：1234 | 耗时：1200 ms | 进程：3 | 事件：1869 | 创建 42 读取 15 …    |
++---------------------------------------------------------------------------------------+
+| [ 事件 (1869) ] [ 路径 (422) ]                                                        |
+| 时间                    | 类型 | 操作   | PID  | 线程/父PID | 文件句柄 | 进程      | 大小 | 偏移 | 路径 |
+| 2026-12-20 15:54:47.855 | 文件 | 读取   | 1234 | 8400       | 0xFFFF.. | powershell| 752  | 0    | C:\... |
+| 2026-12-20 15:54:47.900 | 进程 | 启动   | 5678 | 父 1234    | -        | ping.exe  | -    | -    | C:\... |
++---------------------------------------------------------------------------------------+
+| [ 路径 (422) ] 选项卡内容：PID | 进程 | 路径                                              |
+| 1234 | powershell.exe | C:\Windows\System32\...                                           |
++---------------------------------------------------------------------------------------+
+```
+
+界面与操作逻辑：
+
+- **顶部控制栏**：PID 输入框（仅允许数字）、「包含子进程」复选框（对应 `--no-children` 的反向，默认勾选）、「开始监控」「停止监控」按钮、「自动滚动事件」复选框（默认勾选）、状态栏。监控进行中 PID 输入框与「包含子进程」被禁用，只能点「停止监控」。
+- **启动方式**：带 `--pid` 打开时窗口建立后自动开始监控；不带 PID 时等待用户输入 PID 并点击「开始监控」。带 `--duration <ms>` 时开始监控后经过该毫秒数自动停止，状态栏与标题随之更新。
+- **事件选项卡**：实时展示 `monitor_event` 明细，列为 `时间 / 类型 / 操作 / PID / 线程(父PID) / 文件句柄 / 进程 / 大小 / 偏移 / 路径`。`进程启动` 事件在「线程/父PID」列显示 `父 <pid>`，文件句柄显示 `-`，大小/偏移为空；文件操作显示 Kernel-File 的 `FileObject` 十六进制句柄；读取/写入显示字节数与偏移。时间按本地时间显示，带毫秒。
+- **路径选项卡**：按进程汇总去重后的路径（来自 `monitor_report.processes[].paths`），列为 `PID / 进程 / 路径`，随每次 200ms 刷新同步更新。
+- **路径列宽度**：事件与路径两个列表的「路径」列会按当前内容用 `GetTextExtentPoint32W` 实测像素宽度自动撑开（上限 30000 px），超出屏幕时通过横向滚动条查看；列表本身不截断文本（Windows 公共控件 ListView 没有 259 字符限制，之前看到的截断只是固定列宽裁剪）。
+- **双击详情**：双击事件或路径列表中的任意行，弹出只读详情窗口（等宽上下文：事件显示时间、FILETIME、类型、操作、PID、线程/父PID、文件句柄、映像名、大小、偏移、路径；路径行显示 PID、进程、路径），点「复制全部」把整段文本复制到剪贴板。
+- **选项卡标题**：分别显示 `事件 (<累计收到事件数>)` 与 `路径 (<路径行数>)`；事件列表在 UI 侧最多保留最近 5000 条（超出时从头部裁剪，避免长时间运行内存膨胀）。
+- **刷新机制**：UI 线程用 `WM_TIMER`（200ms）调用 `monitor_session::drain_events()` 追加新事件、`snapshot()` 更新路径与状态栏；不另起线程，ETW 回调线程只写会话内部队列。详情框打开期间主窗口定时器仍会继续刷新。
+- **停止与关闭**：点击「停止监控」或关闭窗口都会先排空事件再调用 `monitor_session::stop()` 停掉 ETW 会话并刷新最终统计；启动失败（缺少管理员权限、PID 不存在等）弹出错误框并在状态栏显示原因。
+- **窗口关闭**：正常关闭返回 `0`；窗口创建失败返回 `1`。界面使用系统 DPI 缩放与消息字体，未做暗色主题适配。
+
 ## 测试
 
 ```bat
@@ -221,4 +311,4 @@ ctest --test-dir build-vs -C Release --output-on-failure
 scripts\msvc.bat ctest --test-dir build --output-on-failure
 ```
 
-`fwtests` 覆盖目录变更监听占位实现；`fwfeature_tests` 覆盖文件占用查询、ETW 状态机统计与进程树规则、非管理员有界失败路径。ETW 的端到端采集需要管理员权限才能实测。
+`fwtests` 覆盖目录变更监听占位实现；`fwfeature_tests` 覆盖文件/目录占用查询（含取消与目录扫描上限路径）、ETW 状态机统计与进程树规则、非管理员有界失败路径。ETW 的端到端采集需要管理员权限；`monitor --interface` 的界面启动、事件与路径选项卡数据接收、自动停止及关闭流程已在本机以管理员权限手动验证。
