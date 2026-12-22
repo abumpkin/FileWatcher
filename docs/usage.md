@@ -1,11 +1,12 @@
 # filewatcher 用户使用说明
 
-`fwcli` 是 filewatcher 的命令行工具，目前提供三个子命令：
+`fwcli` 是 filewatcher 的命令行工具，目前提供三个子命令；不带任何参数运行时打开主界面窗口：
 
 | 子命令 | 作用 |
 |---|---|
+| 不带参数 | 打开主界面窗口：快捷调用占用查询 / 文件监控界面、右键菜单分项管理（逐项添加/修复/移除）、用户提示与帮助 |
 | `users <file\|dir>` | 查询某个文件或文件夹当前正被哪些进程占用；加 `--interface` 打开可视化窗口 |
-| `manage <add\|remove\|status>` | 在资源管理器右键菜单中为文件和文件夹添加（含修复）或移除「查看占用」「监控文件访问」，为可执行文件和快捷方式添加（含修复）或移除「启动并监视文件访问」「监视现有进程文件访问」，`status` 查看当前状态 |
+| `manage <add\|remove\|status>` | 在资源管理器右键菜单中为文件、文件夹和盘符添加（含修复）或移除「查看占用」「监控文件访问」，为可执行文件和快捷方式添加（含修复）或移除「启动并监视文件访问」「监视现有进程文件访问」，`status` 查看当前状态 |
 | `monitor --pid <pid>` | 按进程树（目标进程 + 全部子进程）监控文件操作行为，输出逐进程统计与整树汇总；另支持 `--path <文件\|目录>`、`--launch <程序\|快捷方式>`、`--existing <程序\|快捷方式>`；加 `--interface` 打开可视化窗口 |
 
 仅支持 Windows x64。`fwcli.exe` 内嵌 UAC 清单（`requireAdministrator`），启动时会请求管理员权限。
@@ -40,10 +41,12 @@ scripts\msvc.bat cmake --build build
 - **不要在 Git Bash 里直接运行**：bash 不能代弹 UAC，会报 `Permission denied`。
 - `users` 本身只需要 Restart Manager（不要求提权），但因为整个 exe 带管理员清单，也会随进程一起提权。
 - `monitor` 使用的内核 ETW 会话必须要有管理员权限（以库函数方式在非管理员进程里调用会快速失败并返回提权提示，不会挂住）。
+- **界面模式不残留控制台窗口**：不带参数运行，或子命令带 `--interface/--gui` 时，程序在打开界面前调用 `FreeConsole()` 脱离控制台——从资源管理器双击或右键菜单项启动时，不会留下黑色命令行窗口；从 cmd / PowerShell 启动时父窗口照常存在（控制台属于 shell，只是本进程脱离），参数报错等提示在脱离之前仍照常打到 stderr。纯文本子命令不受影响。
 
 ## 用法总览
 
 ```text
+fwcli
 fwcli users [<file|dir>] [--json | --interface]
 fwcli manage <add|remove|status> [--json]
 fwcli monitor [--pid <pid> | --path <file|dir> | --launch <exe|lnk> | --existing <exe|lnk>] [options] [--interface]
@@ -63,6 +66,50 @@ fwcli monitor [--pid <pid> | --path <file|dir> | --launch <exe|lnk> | --existing
 | `0` | 成功 |
 | `1` | 运行错误（路径不存在、PID 不存在、权限不足等），错误信息输出到 stderr |
 | `2` | 用法错误（缺少参数或参数无法识别），用法提示输出到 stderr |
+
+## 主界面（不带参数运行）
+
+```bat
+fwcli.exe
+```
+
+不带任何参数运行 `fwcli.exe` 时打开原生 Win32 主界面窗口（不再输出用法提示到 stderr），集中提供：
+
+```text
++-----------------------------------------------------------------------------------+
+| 快捷操作                                                                          |
+| [查询文件占用...] [查询文件夹占用...] [监控文件路径...] [监控文件夹路径...]        |
+| [启动并监视...]   [监视现有进程...]   [打开监控界面]   [查看帮助...]               |
++-----------------------------------------------------------------------------------+
+| 右键菜单管理（分项）                        [刷新状态(F5)] [全部添加/修复] [全部移除] |
+| 菜单项               | 右键对象           | 状态         | 详情                    |
+| 查看占用             | 文件、文件夹、盘符   | 已安装       | "C:\...\fwcli.exe" users "%1" --interface |
+| 监控文件访问         | 文件、文件夹、盘符   | 未安装       |                         |
+| 启动并监视文件访问   | 可执行文件、快捷方式 | 已损坏（1 项需修复） | 文件夹：...      |
+| 监视现有进程文件访问 | 可执行文件、快捷方式 | 部分安装（1/2） | ...                    |
+| [添加/修复所选] [移除所选]                                                        |
++-----------------------------------------------------------------------------------+
+| 用户提示                                                                          |
+| 当前权限：管理员    程序路径：C:\...\fwcli.exe                                    |
+| • 快捷操作：选择文件/文件夹后会打开独立的占用查询或文件监控窗口；...              |
++-----------------------------------------------------------------------------------+
+| 状态栏：右键菜单状态：1/4 项已安装完好，1 项需修复，2 项未安装                    |
++-----------------------------------------------------------------------------------+
+```
+
+界面与操作逻辑：
+
+- **快捷操作**：八个按钮都直接调用对应功能——「查询文件占用...」「查询文件夹占用...」弹出文件/文件夹选择框后打开 `users --interface` 窗口（带所选路径立即查询）；「监控文件路径...」「监控文件夹路径...」打开 `monitor --path` 模式的监控窗口并自动开始；「启动并监视...」选择程序或快捷方式后打开 `monitor --launch` 窗口（挂起启动 → 建 ETW 会话 → 恢复运行）；「监视现有进程...」选择程序或快捷方式后调用 `--existing` 的逻辑查找运行中的同名进程，找不到时弹提示框，找到后打开监控窗口（多个实例全部作为根进程）；「打开监控界面」打开不带 PID 的监控窗口等待输入 PID；「查看帮助...」弹出只读帮助框（与详情框共用 `detail_dialog.cpp`，支持一键复制全部）。
+- **子窗口期间**：子界面（占用查询 / 监控窗口）运行期间主窗口暂时禁用，关闭子窗口后恢复并回到主界面；主界面窗口本身关闭后结束进程。子窗口创建失败时（注册窗口类或建窗返回失败）会弹错误框并在状态栏说明原因，不会静默返回。
+- **右键菜单管理（分项）**：列表每行对应一个菜单项（共 4 项、10 条注册表键，「查看占用」「监控文件访问」各含文件 / 文件夹 / 盘符 3 条，另两项各含可执行文件 / 快捷方式 2 条，与 `fwcli manage` 操作的是同一组键），列出菜单项显示名、右键对象（文件、文件夹、盘符 / 可执行文件、快捷方式）、状态与详情：
+  - 状态取值：`已安装`（该项所有键完好，详情显示当前命令）、`未安装`（键都不存在）、`已损坏（N 项需修复）`（详情列出每个异常键的问题，如显示名不一致、命令指向旧程序、存在 `LegacyDisable` 等）、`部分安装（N/M）`（只装了部分对象，详情列出已有命令或问题）。
+  - **分项管理**：选中某一行后点「添加/修复所选」（对该菜单项执行 add：不存在则创建、损坏则修复、已正确则不变）或「移除所选」（删除该菜单项的全部键，未安装时置灰）；「全部添加/修复」「全部移除」对全部 4 项生效；「刷新状态(F5)」重新读取注册表状态。操作结果在状态栏与提示框反馈，失败时弹错误框。
+  - 双击任意行弹出只读详情框：显示菜单项、动词、右键对象、状态、注册表键计数与逐项详情。
+- **用户提示**：显示当前是否管理员权限（`is_elevated()`）、当前 `fwcli.exe` 路径，以及快捷操作、右键菜单分项管理和 HKCU 生效范围的简要说明。
+- **状态栏**：默认显示右键菜单汇总状态（`N/4 项已安装完好，M 项需修复，K 项未安装`），执行操作后显示本次结果（如 `新增 2 项，修复 0 项，保持不变 0 项`），打开/关闭子窗口时显示对应提示。
+- **快捷键**：`F5` 刷新右键菜单状态。
+- **权限与范围**：主界面本身仍以 `fwcli.exe` 的 `requireAdministrator` 清单启动；右键菜单写入 `HKCU\Software\Classes`（仅当前提权账号生效），Windows 11 位于「显示更多选项」；监控窗口的 ETW 会话需要管理员权限。
+- 界面使用系统 DPI 缩放与消息字体；未做暗色主题适配。退出码：正常关闭为 `0`，窗口创建失败为 `1`。
 
 ## `users`：查询文件 / 文件夹被哪些进程占用
 
@@ -160,14 +207,16 @@ fwcli.exe manage status --json
 | `remove` | 删除全部菜单项（`removed`）；不存在时视为成功（`absent`） |
 | `status` | 只检查不改写：每项为 `ok` / `broken`（附 `issue` 原因）/ `absent` |
 
-菜单项（共 8 条注册表键）：
+菜单项（共 10 条注册表键）：
 
 | 菜单显示名 | 右键对象（文件类） | 写入位置（当前用户，无需管理员权限） | `command` 子键默认值 |
 |---|---|---|---|
-| 查看占用 | 文件 / 文件夹 | `HKCU\Software\Classes\*\shell\FileWatcherUsers`、`...\Directory\shell\FileWatcherUsers` | `"<当前 fwcli.exe 全路径>" users "%1" --interface` |
-| 监控文件访问 | 文件 / 文件夹 | `HKCU\Software\Classes\*\shell\FileWatcherMonitor`、`...\Directory\shell\FileWatcherMonitor` | `"<当前 fwcli.exe 全路径>" monitor --path "%1" --interface` |
+| 查看占用 | 文件 / 文件夹 / 盘符 | `HKCU\Software\Classes\*\shell\FileWatcherUsers`、`...\Directory\shell\FileWatcherUsers`、`...\Drive\shell\FileWatcherUsers` | `"<当前 fwcli.exe 全路径>" users "%1" --interface`（盘符类为 `users %1 --interface`，占位符不带引号） |
+| 监控文件访问 | 文件 / 文件夹 / 盘符 | `HKCU\Software\Classes\*\shell\FileWatcherMonitor`、`...\Directory\shell\FileWatcherMonitor`、`...\Drive\shell\FileWatcherMonitor` | `"<当前 fwcli.exe 全路径>" monitor --path "%1" --interface`（盘符类为 `monitor --path %1 --interface`，占位符不带引号） |
 | 启动并监视文件访问 | 可执行文件 / 快捷方式 | `HKCU\Software\Classes\exefile\shell\FileWatcherLaunchMonitor`、`...\lnkfile\shell\FileWatcherLaunchMonitor` | `"<当前 fwcli.exe 全路径>" monitor --launch "%1" --interface` |
 | 监视现有进程文件访问 | 可执行文件 / 快捷方式 | `HKCU\Software\Classes\exefile\shell\FileWatcherExistingMonitor`、`...\lnkfile\shell\FileWatcherExistingMonitor` | `"<当前 fwcli.exe 全路径>" monitor --existing "%1" --interface` |
+
+盘符类（`Drive`）单独不带引号：右键盘符时 `%1` 展开成 `D:\`，结尾反斜杠会转义右引号，`"%1"` 会被命令行解析吞掉后续参数（实测 `--path "D:\" --interface` 解析成一个坏参数）；盘符名不可能含空格，裸 `%1` 安全。盘符根目录（`D:\`）作为 `--path` 监控目标或 `users` 查询目标都已支持（前缀匹配对「以分隔符结尾的根目录」特判，句柄枚举同样处理）。
 
 菜单显示名写在键默认值与 `MUIVerb`。点击菜单项会以管理员身份启动 `fwcli.exe`（因 `fwcli.exe` 内嵌 `requireAdministrator` 清单，会弹 UAC），分别打开占用查询窗口或对应模式的监控窗口（`--path` 监控该文件/目录上的所有文件访问，`--launch` 以挂起方式启动目标程序再恢复、从头监控其进程树，`--existing` 监控已在运行的同名进程）。`add` 会用**运行时的 fwcli.exe 路径**写入命令：移动或重新部署 `fwcli.exe` 后重新执行一次 `fwcli.exe manage add` 即可修复为最新路径。写入的 `HKCU` 是触发 UAC 提权的账号的注册表；如果当前用户与提权账号不同，菜单项会出现在提权账号下。也正因 `fwcli.exe` 带 UAC 清单，执行 `manage` 本身同样会弹 UAC（虽然写 HKCU 不需要管理员权限）。
 
@@ -197,7 +246,7 @@ JSON 输出示例（每项含 `target`、`verb`、`label`、`key`、`state`、`a
 {"root":"HKCU","changed":true,"entries":[{"target":"file","verb":"FileWatcherUsers","label":"查看占用","key":"Software\\Classes\\*\\shell\\FileWatcherUsers","state":"ok","action":"created","command":"\"C:\\tools\\fwcli.exe\" users \"%1\" --interface","issue":""},{"target":"directory","verb":"FileWatcherUsers","label":"查看占用","key":"Software\\Classes\\Directory\\shell\\FileWatcherUsers","state":"ok","action":"created","command":"\"C:\\tools\\fwcli.exe\" users \"%1\" --interface","issue":""}]}
 ```
 
-Windows 11 的经典 `shell` 动词位于「显示更多选项」（Shift+F10）二级菜单中。
+Windows 11 的经典 `shell` 动词位于「显示更多选项」（Shift+F10）二级菜单中。除命令行外，也可在不带参数运行 `fwcli.exe` 打开的主界面中按菜单项分项管理（见上文「主界面」）。
 
 ## `monitor`：按进程树监控文件操作
 
@@ -399,4 +448,4 @@ ctest --test-dir build-vs -C Release --output-on-failure
 scripts\msvc.bat ctest --test-dir build --output-on-failure
 ```
 
-`fwtests` 覆盖目录变更监听占位实现；`fwfeature_tests` 覆盖文件/目录占用查询（含取消与目录扫描上限路径）、ETW 状态机统计与进程树规则、路径监控/多根进程状态机、`exec_target`（路径规范化、目录判断、挂起启动与运行进程查找）、非管理员有界失败路径；`fwmenu_tests` 覆盖右键菜单项的添加/幂等/修复/移除（只写临时注册表键并在结束时清理）。ETW 的端到端采集需要管理员权限；`monitor --interface` 的界面启动、事件与路径选项卡数据接收、自动停止及关闭流程已在本机以管理员权限手动验证。
+`fwtests` 覆盖目录变更监听占位实现；`fwfeature_tests` 覆盖文件/目录占用查询（含取消与目录扫描上限路径）、ETW 状态机统计与进程树规则、路径监控/多根进程状态机、`exec_target`（路径规范化、目录判断、挂起启动与运行进程查找）、非管理员有界失败路径；`fwmenu_tests` 覆盖右键菜单项的添加/幂等/修复/移除与按菜单项汇总（`summarize_shell_menu`，只写临时注册表键并在结束时清理）。ETW 的端到端采集需要管理员权限；`monitor --interface` 的界面启动、事件与路径选项卡数据接收、自动停止及关闭流程已在本机以管理员权限手动验证。

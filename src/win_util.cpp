@@ -43,6 +43,13 @@ namespace fw {
     std::wstring nt_to_dos_path(const std::wstring &nt_path) {
         for (const auto &d : drive_map()) {
             const size_t n = d.device.size();
+            // 设备名本身（无尾分隔符）就是盘符根目录，例如句柄枚举剥掉
+            // "D:\" 的尾部反斜杠后拿到的 \Device\HarddiskVolume3。
+            if (nt_path.size() == n) {
+                if (::_wcsicmp(nt_path.c_str(), d.device.c_str()) == 0)
+                    return d.dos + L"\\";
+                continue;
+            }
             if (nt_path.size() > n && nt_path[n] == L'\\' &&
                 ::_wcsnicmp(nt_path.c_str(), d.device.c_str(), n) == 0) {
                 return d.dos + nt_path.substr(n);

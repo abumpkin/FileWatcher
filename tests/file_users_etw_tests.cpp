@@ -1,6 +1,7 @@
 #include "etw_monitor.hpp"
 #include "exec_target.hpp"
 #include "file_users.hpp"
+#include "win_util.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -153,6 +154,22 @@ namespace {
                   r.tree_total.reads == 1,
             "path mode aggregate totals");
 
+        // 盘符根目录（右键盘符展开出的 "D:\"）：过滤器尾部的分隔符
+        // 不能破坏「前缀 + 分隔边界」匹配。
+        fw::detail::monitor_state root_st(0, true, L"D:\\", true);
+        check(root_st.is_path_mode(), "drive root keeps path mode");
+        check(root_st.path_matches(L"D:\\a.txt"),
+            "drive root matches direct child");
+        check(root_st.path_matches(L"d:\\sub\\b.bin"),
+            "drive root matches nested path, any case");
+        check(root_st.path_matches(L"D:\\"), "drive root matches itself");
+        check(!root_st.path_matches(L"E:\\a.txt"),
+            "drive root rejects another drive");
+        check(!root_st.path_matches(L"D:ab.txt"),
+            "drive root requires separator boundary");
+        const auto rr = root_st.build_report(1);
+        check(rr.path_filter == L"D:\\", "report keeps the root filter text");
+
         // 精确文件模式：不匹配同前缀的其他文件名
         fw::detail::monitor_state file_st(0, true, L"C:\\data\\a.txt", false);
         file_st.on_create(10, 1, L"C:\\data\\a.txt");
@@ -162,6 +179,30 @@ namespace {
         const auto *fp = find_proc(fr, 10);
         check(fp != nullptr && fp->counts.creates == 1,
             "file path mode only matches exact path");
+    }
+
+    // 盘符根目录（右键盘符展开出的 "C:\"）：DOS↔NT 路径换算必须成对，
+    // 且只有设备名本身（不带尾分隔符）也要能换回 "C:\"——目录句柄枚举
+    // 会剥掉尾部反斜杠做前缀匹配，命中根目录本身时拿到的就是这个形状。
+    void test_drive_root_paths() {
+        wchar_t sd[8] = {};
+        const DWORD n = ::GetEnvironmentVariableW(L"SystemDrive", sd, 8);
+        if (n == 0 || n >= 8) {
+            check(true, "SystemDrive unavailable, drive root checks skipped");
+            return;
+        }
+        const std::wstring root = std::wstring(sd) + L"\\";
+        check(fw::is_directory_path(root), "drive root is a directory");
+        const std::wstring nt = fw::dos_to_nt_path(root);
+        check(!nt.empty(), "drive root converts to an NT path");
+        std::wstring bare = nt;
+        while (bare.size() > 1 && bare.back() == L'\\') bare.pop_back();
+        check(fw::nt_to_dos_path(nt) == root,
+            "drive root NT path converts back to the root");
+        check(fw::nt_to_dos_path(bare) == root,
+            "bare device name converts to the drive root");
+        check(fw::nt_to_dos_path(bare + L"\\a.txt") == root + L"a.txt",
+            "child of the drive root converts with the separator restored");
     }
 
     void test_multi_root_state() {
@@ -378,6 +419,7 @@ namespace {
 int main() {
     test_state_machine();
     test_path_mode_state();
+    test_drive_root_paths();
     test_multi_root_state();
     test_exec_target();
     test_find_file_users();

@@ -212,12 +212,16 @@ namespace fw {
         void update_controls(ui_state &st) {
             const BOOL idle = st.running ? FALSE : TRUE;
             const bool path_mode = !st.path_filter.empty();
+            // 「启动并监视」模式下 PID 框开局是空的（进程由本界面挂起启动后
+            // 才填入 PID），不能按「必须有 PID」置灰，否则自动开始和手动
+            // 点击都会被挡住。
+            const bool launch_mode = !st.launch_path.empty();
             const BOOL has_pid = ::GetWindowTextLengthW(st.pid_edit) > 0;
             ::EnableWindow(st.pid_edit, idle && !path_mode ? TRUE : FALSE);
             ::EnableWindow(
                 st.track_children, idle && !path_mode ? TRUE : FALSE);
-            ::EnableWindow(
-                st.start, idle && (path_mode || has_pid) ? TRUE : FALSE);
+            ::EnableWindow(st.start,
+                idle && (path_mode || launch_mode || has_pid) ? TRUE : FALSE);
             ::EnableWindow(st.stop, idle ? FALSE : TRUE);
         }
 
@@ -652,8 +656,11 @@ namespace fw {
         void start_monitoring(ui_state &st) {
             if (st.session) stop_monitoring(st);
             const bool path_mode = !st.path_filter.empty();
+            // 启动并监视模式自己产生根进程（挂起启动 → 建会话 → 恢复），
+            // 和路径模式一样不适用「必须先填 PID」的门禁。
+            const bool launch_mode = !st.launch_path.empty();
             std::uint32_t pid = 0;
-            if (!path_mode) {
+            if (!path_mode && !launch_mode) {
                 wchar_t buf[64] = {};
                 ::GetWindowTextW(
                     st.pid_edit, buf, static_cast<int>(std::size(buf)));

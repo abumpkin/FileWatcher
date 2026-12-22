@@ -8,7 +8,8 @@ add_library(fw STATIC
   shell_menu.cpp
   detail_dialog.cpp
   users_ui.cpp
-  monitor_ui.cpp)
+  monitor_ui.cpp
+  main_ui.cpp)
 target_link_libraries(fw PUBLIC fw_flags rstrtmgr tdh advapi32 ntdll
   comctl32 user32 gdi32 shell32 comdlg32 ole32)
 target_include_directories(fw PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

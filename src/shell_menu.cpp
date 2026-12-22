@@ -99,6 +99,7 @@ namespace fw {
         const wchar_t *target_name(const std::wstring &cls) {
             if (cls == L"*") return L"file";
             if (cls == L"Directory") return L"directory";
+            if (cls == L"Drive") return L"drive";
             if (cls == L"exefile") return L"executable";
             if (cls == L"lnkfile") return L"shortcut";
             return cls.c_str();
@@ -246,10 +247,18 @@ namespace fw {
 
     std::vector<shell_menu_item> default_shell_menu_items() {
         return {
-            {L"FileWatcherUsers", L"查看占用", {L"*", L"Directory"},
-                L"users \"%1\" --interface"},
-            {L"FileWatcherMonitor", L"监控文件访问", {L"*", L"Directory"},
-                L"monitor --path \"%1\" --interface"},
+            {L"FileWatcherUsers", L"查看占用",
+                {L"*", L"Directory", L"Drive"}, L"users \"%1\" --interface",
+                // 盘符根展开出的 %1 形如 "D:\"，带引号时结尾反斜杠会转义
+                // 右引号（CommandLineToArgvW 实测：--path "D:\" --interface
+                // 解析成单个坏参数），盘符又不可能含空格，故用不带引号的 %1。
+                L"users %1 --interface"},
+            {L"FileWatcherMonitor", L"监控文件访问",
+                {L"*", L"Directory", L"Drive"},
+                L"monitor --path \"%1\" --interface",
+                L"monitor --path %1 --interface"},
+            // 后两项只挂 exefile/lnkfile，没有 Drive 类，
+            // drive_args 省略，取头文件里的默认空串。
             {L"FileWatcherLaunchMonitor", L"启动并监视文件访问",
                 {L"exefile", L"lnkfile"},
                 L"monitor --launch \"%1\" --interface"},
@@ -258,6 +267,18 @@ namespace fw {
                 L"monitor --existing \"%1\" --interface"},
         };
     }
+
+    namespace {
+
+        // 「Drive」类用专用模板（占位符不带引号），其余类用 args。
+        const std::wstring &args_for_class(
+            const shell_menu_item &item, const std::wstring &cls) {
+            if (cls == L"Drive" && !item.drive_args.empty())
+                return item.drive_args;
+            return item.args;
+        }
+
+    } // namespace
 
     std::expected<shell_menu_report, std::wstring> apply_shell_menu(
         shell_menu_action action, const shell_menu_options &options) {
@@ -276,9 +297,9 @@ namespace fw {
 
         shell_menu_report report;
         for (const auto &item : opts.items) {
-            const std::wstring desired =
-                std::format(L"\"{}\" {}", opts.exe_path, item.args);
             for (const auto &cls : item.classes) {
+                const std::wstring desired = std::format(
+                    L"\"{}\" {}", opts.exe_path, args_for_class(item, cls));
                 const std::wstring key_path =
                     opts.base + L"\\" + cls + L"\\shell\\" + item.verb;
                 const std::wstring target = target_name(cls);
@@ -324,6 +345,102 @@ namespace fw {
             }
         }
         return report;
+    }
+
+    namespace {
+
+        std::wstring target_zh(const std::wstring &cls) {
+            if (cls == L"file") return L"文件";
+            if (cls == L"directory") return L"文件夹";
+            if (cls == L"drive") return L"盘符";
+            if (cls == L"executable") return L"可执行文件";
+            if (cls == L"shortcut") return L"快捷方式";
+            return cls;
+        }
+
+        std::wstring targets_zh(const shell_menu_item &item) {
+            std::wstring out;
+            for (size_t i = 0; i < item.classes.size(); ++i) {
+                if (i != 0) out += L"、";
+                const std::wstring &c = item.classes[i];
+                if (c == L"*")
+                    out += L"文件";
+                else if (c == L"Directory")
+                    out += L"文件夹";
+                else if (c == L"Drive")
+                    out += L"盘符";
+                else if (c == L"exefile")
+                    out += L"可执行文件";
+                else if (c == L"lnkfile")
+                    out += L"快捷方式";
+                else
+                    out += c;
+            }
+            return out;
+        }
+
+    } // namespace
+
+    std::vector<shell_menu_summary> summarize_shell_menu(
+        const shell_menu_report &report,
+        const std::vector<shell_menu_item> &items) {
+        std::vector<shell_menu_item> config =
+            items.empty() ? default_shell_menu_items() : items;
+        std::vector<shell_menu_summary> out;
+        out.reserve(config.size());
+        for (const auto &item : config) {
+            shell_menu_summary s;
+            s.verb = item.verb;
+            s.label = item.label;
+            s.targets = targets_zh(item);
+            std::wstring detail;
+            std::wstring first_command;
+            for (const auto &e : report.entries) {
+                if (e.verb != item.verb) continue;
+                ++s.total;
+                std::wstring line;
+                switch (e.state) {
+                case shell_menu_state::ok:
+                    ++s.ok;
+                    if (first_command.empty()) first_command = e.command;
+                    line = target_zh(e.target) + L"：" + e.command;
+                    break;
+                case shell_menu_state::broken:
+                    ++s.broken;
+                    line =
+                        target_zh(e.target) + L"：" +
+                        (e.issue.empty() ? std::wstring(L"需要修复") : e.issue);
+                    break;
+                case shell_menu_state::absent:
+                    ++s.absent;
+                    break;
+                }
+                if (!line.empty()) {
+                    if (!detail.empty()) detail += L"\n";
+                    detail += line;
+                }
+            }
+            const bool all_healthy = s.total > 0 && s.ok == s.total;
+            detail = all_healthy ? first_command : detail;
+            if (all_healthy) {
+                s.status = L"已安装";
+            }
+            else if (s.broken > 0) {
+                s.status = std::format(L"已损坏（{} 项需修复）", s.broken);
+            }
+            else if (s.ok == 0 && s.absent == s.total) {
+                s.status = L"未安装";
+            }
+            else if (s.ok + s.absent == s.total) {
+                s.status = std::format(L"部分安装（{}/{}）", s.ok, s.total);
+            }
+            else {
+                s.status = std::format(L"已安装 {}/{}", s.ok, s.total);
+            }
+            s.detail = detail;
+            out.push_back(std::move(s));
+        }
+        return out;
     }
 
 } // namespace fw

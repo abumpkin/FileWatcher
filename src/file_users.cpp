@@ -562,7 +562,12 @@ namespace fw {
             const std::wstring dir_full = strip_trailing_slash(full_path(path));
 
             if (is_elevated()) {
-                const std::wstring nt = dos_to_nt_path(dir_full);
+                std::wstring nt = dos_to_nt_path(dir_full);
+                // 盘符根目录（"D:\"）换算出的 NT 路径以分隔符结尾
+                // （\Device\HarddiskVolume3\），留着会让「前缀 + 分隔边界」
+                // 判定永远落空；去掉尾分隔符后根目录本身与子路径都能命中。
+                while (nt.size() > 1 && nt.back() == L'\\')
+                    nt.pop_back();
                 if (nt.empty()) {
                     result.note =
                         L"无法把目录路径换算成 NT 设备路径，无法做句柄枚举";

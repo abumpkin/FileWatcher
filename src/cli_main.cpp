@@ -1,6 +1,7 @@
 #include "etw_monitor.hpp"
 #include "exec_target.hpp"
 #include "file_users.hpp"
+#include "main_ui.hpp"
 #include "monitor_ui.hpp"
 #include "shell_menu.hpp"
 #include "users_ui.hpp"
@@ -17,6 +18,7 @@
 #include <windows.h>
 
 // 命令行入口：
+//   fwcli （不带参数打开主界面：快捷调用、右键菜单分项管理、提示与帮助）
 //   fwcli users [<文件或目录路径>] [--json | --interface]
 //   fwcli manage <add|remove|status> [--json]
 //   fwcli monitor [--pid <pid> | --path <路径> | --launch <程序> | --existing
@@ -50,6 +52,16 @@ namespace {
         ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
             s.data(), n, nullptr, nullptr);
         return s;
+    }
+
+    // 进入界面前释放控制台：双击或右键菜单启动时系统为本进程分配了控制台
+    // 窗口，FreeConsole 让它随本进程脱离而关闭；从 cmd/PowerShell 启动时
+    // 控制台属父 shell，只是本进程脱离，父窗口不受影响。放在打开窗口之前、
+    // 参数报错之后调用，报错（如 --existing 找不到进程）仍先打到 stderr。
+    void detach_console() noexcept {
+        // 先冲掉可能残留的缓冲，避免脱离后标准句柄失效造成输出丢失。
+        std::fflush(nullptr);
+        ::FreeConsole();
     }
 
     std::string json_escape(const std::string &s) {
@@ -186,7 +198,10 @@ namespace {
             else
                 return print_usage();
         }
-        if (use_ui) return fw::run_users_interface(path);
+        if (use_ui) {
+            detach_console();
+            return fw::run_users_interface(path);
+        }
         if (path.empty()) return print_usage();
 
         auto res = fw::find_path_users(path);
@@ -579,6 +594,7 @@ namespace {
                 ui.initial_pid = (*pids)[0];
                 ui.extra_roots.assign(pids->begin() + 1, pids->end());
             }
+            detach_console();
             return fw::run_monitor_interface(ui);
         }
         if (modes == 0) return print_usage();
@@ -723,7 +739,10 @@ int wmain(int argc, wchar_t **argv) {
     args.reserve(static_cast<size_t>(argc));
     for (int i = 0; i < argc; ++i)
         args.emplace_back(argv[i]);
-    if (args.size() < 2) return print_usage();
+    if (args.size() < 2) {
+        detach_console();
+        return fw::run_main_interface();
+    }
     if (args[1] == L"users") return run_users(args);
     if (args[1] == L"manage") return run_manage(args);
     if (args[1] == L"monitor") return run_monitor(args);

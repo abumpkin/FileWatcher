@@ -157,6 +157,11 @@ namespace fw {
                 }
                 if (p.size() == n) return true;
                 if (!path_is_dir_) return false;
+                // 盘符根目录（"D:\"）的过滤器本身以分隔符结尾，
+                // 前缀命中后子路径直接跟在后面，没有再叠一个分隔符。
+                if (path_filter_[n - 1] == L'\\' ||
+                    path_filter_[n - 1] == L'/')
+                    return true;
                 return p[n] == L'\\' || p[n] == L'/';
             }
 
