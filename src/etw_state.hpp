@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cwctype>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -89,6 +90,8 @@ namespace fw {
         std::vector<process_file_stats> processes; // 每个进程单独统计
         file_op_counts tree_total;                 // 目标进程及全部后代的汇总
         std::uint64_t events_seen = 0;             // 回调收到的 ETW 记录数
+        std::wstring path_filter; // 路径监控模式下的过滤路径（已规范化）
+        bool path_is_dir = false; // 路径监控模式：目录（含子树）还是单个文件
     };
 
     namespace detail {
@@ -103,16 +106,58 @@ namespace fw {
         // 单独拆出来是为了让统计逻辑能在没有管理员权限时被测试直接喂事件。
         class monitor_state {
             public:
-            explicit monitor_state(
-                std::uint32_t root_pid, bool track_children = true)
-                : root_pid_(root_pid), track_children_(track_children) {
-                node root;
-                root.parent_pid = 0;
-                procs_.emplace(root_pid, std::move(root));
+            explicit monitor_state(std::uint32_t root_pid,
+                bool track_children = true,
+                const std::wstring &path_filter = {}, bool path_is_dir = false,
+                const std::vector<std::uint32_t> &extra_roots = {})
+                : root_pid_(root_pid), track_children_(track_children),
+                  path_filter_(path_filter), path_is_dir_(path_is_dir) {
+                while (
+                    path_filter_.size() > 3 && (path_filter_.back() == L'\\' ||
+                                                   path_filter_.back() == L'/'))
+                    path_filter_.pop_back();
+                path_mode_ = !path_filter_.empty();
+                if (!path_mode_) {
+                    roots_.push_back(root_pid_);
+                    for (const std::uint32_t p : extra_roots) {
+                        if (p != 0 && std::find(roots_.begin(), roots_.end(),
+                                          p) == roots_.end())
+                            roots_.push_back(p);
+                    }
+                    for (const std::uint32_t p : roots_) {
+                        node root;
+                        root.parent_pid = 0;
+                        procs_.emplace(p, std::move(root));
+                    }
+                }
             }
 
             [[nodiscard]] bool is_tracked(std::uint32_t pid) const {
-                return procs_.contains(pid);
+                return path_mode_ || procs_.contains(pid);
+            }
+
+            [[nodiscard]] bool is_path_mode() const noexcept {
+                return path_mode_;
+            }
+
+            // 路径是否落在监控范围内：文件按完整路径精确匹配（忽略大小写），
+            // 目录同时匹配其下任意子路径（要求路径分隔处边界一致）。
+            [[nodiscard]] bool path_matches(const std::wstring &path) const {
+                if (!path_mode_ || path.empty()) return false;
+                std::wstring p = path;
+                while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
+                    p.pop_back();
+                const auto fold = [](wchar_t c) {
+                    return static_cast<wchar_t>(std::towlower(c));
+                };
+                const size_t n = path_filter_.size();
+                if (p.size() < n) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    if (fold(p[i]) != fold(path_filter_[i])) return false;
+                }
+                if (p.size() == n) return true;
+                if (!path_is_dir_) return false;
+                return p[n] == L'\\' || p[n] == L'/';
             }
 
             // 该进程记录的映像名；不在树内返回空串。
@@ -127,22 +172,30 @@ namespace fw {
             // 多个进程共用同一个值），所以映射按 FileObject 全局保存。
             [[nodiscard]] std::wstring path_for(
                 std::uint32_t pid, std::uint64_t file_object) const {
-                if (!procs_.contains(pid)) return {};
+                if (!path_mode_ && !procs_.contains(pid)) return {};
                 const auto oit = open_files_.find(file_object);
                 return oit == open_files_.end() ? std::wstring{} : oit->second;
             }
 
             // 用监控开始时的一次性进程快照，按父链闭包补齐目标进程的后代。
             void seed_snapshot(const std::vector<snapshot_entry> &entries) {
-                const snapshot_entry *root_entry = nullptr;
-                for (const auto &e : entries) {
-                    if (e.pid == root_pid_) root_entry = &e;
+                if (path_mode_) {
+                    for (const auto &e : entries) {
+                        node n;
+                        n.parent_pid = e.parent_pid;
+                        n.image_name = e.image_name;
+                        procs_.emplace(e.pid, std::move(n));
+                    }
+                    return;
                 }
-                if (root_entry != nullptr) {
-                    auto it = procs_.find(root_pid_);
+                for (const auto &e : entries) {
+                    if (std::find(roots_.begin(), roots_.end(), e.pid) ==
+                        roots_.end())
+                        continue;
+                    auto it = procs_.find(e.pid);
                     if (it != procs_.end()) {
-                        it->second.parent_pid = root_entry->parent_pid;
-                        it->second.image_name = root_entry->image_name;
+                        it->second.parent_pid = e.parent_pid;
+                        it->second.image_name = e.image_name;
                     }
                 }
                 if (!track_children_) return;
@@ -152,7 +205,7 @@ namespace fw {
                     children;
                 for (const auto &e : entries)
                     children[e.parent_pid].push_back(&e);
-                std::vector<std::uint32_t> queue{root_pid_};
+                std::vector<std::uint32_t> queue = roots_;
                 for (size_t i = 0; i < queue.size(); ++i) {
                     const std::uint32_t parent = queue[i];
                     auto it = children.find(parent);
@@ -173,6 +226,19 @@ namespace fw {
             std::vector<snapshot_entry> on_process_start(std::uint32_t pid,
                 std::uint32_t parent_pid, const std::wstring &image_name) {
                 std::vector<snapshot_entry> added;
+                if (path_mode_) {
+                    auto it = procs_.find(pid);
+                    if (it == procs_.end()) {
+                        node n;
+                        n.parent_pid = parent_pid;
+                        n.image_name = image_name;
+                        procs_.emplace(pid, std::move(n));
+                    }
+                    else if (!image_name.empty()) {
+                        it->second.image_name = image_name;
+                    }
+                    return added;
+                }
                 if (!track_children_ || procs_.contains(pid)) return added;
                 pending_.push_back({pid, parent_pid, image_name});
                 bool changed = true;
@@ -203,6 +269,14 @@ namespace fw {
 
             void on_create(std::uint32_t pid, std::uint64_t file_object,
                 const std::wstring &path) {
+                if (path_mode_) {
+                    if (!path_matches(path)) return;
+                    node &n = ensure_node(pid);
+                    ++n.counts.creates;
+                    open_files_[file_object] = path;
+                    n.paths.insert(path);
+                    return;
+                }
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.creates;
@@ -214,6 +288,16 @@ namespace fw {
 
             void on_read(std::uint32_t pid, std::uint64_t file_object,
                 std::uint32_t size) {
+                if (path_mode_) {
+                    const auto it = open_files_.find(file_object);
+                    if (it == open_files_.end() || !path_matches(it->second))
+                        return;
+                    node &n = ensure_node(pid);
+                    ++n.counts.reads;
+                    n.counts.read_bytes += size;
+                    n.paths.insert(it->second);
+                    return;
+                }
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.reads;
@@ -224,6 +308,16 @@ namespace fw {
 
             void on_write(std::uint32_t pid, std::uint64_t file_object,
                 std::uint32_t size) {
+                if (path_mode_) {
+                    const auto it = open_files_.find(file_object);
+                    if (it == open_files_.end() || !path_matches(it->second))
+                        return;
+                    node &n = ensure_node(pid);
+                    ++n.counts.writes;
+                    n.counts.write_bytes += size;
+                    n.paths.insert(it->second);
+                    return;
+                }
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.writes;
@@ -234,6 +328,17 @@ namespace fw {
 
             void on_rename(std::uint32_t pid, std::uint64_t file_object,
                 const std::wstring &new_path) {
+                if (path_mode_) {
+                    if (!path_matches(new_path)) {
+                        open_files_.erase(file_object);
+                        return;
+                    }
+                    node &n = ensure_node(pid);
+                    ++n.counts.renames;
+                    open_files_[file_object] = new_path;
+                    n.paths.insert(new_path);
+                    return;
+                }
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.renames;
@@ -245,6 +350,25 @@ namespace fw {
 
             void on_delete(std::uint32_t pid, std::uint64_t file_object,
                 const std::wstring &path) {
+                if (path_mode_) {
+                    std::wstring matched;
+                    if (!path.empty()) {
+                        if (!path_matches(path)) return;
+                        matched = path;
+                        open_files_[file_object] = path;
+                    }
+                    else {
+                        const auto it = open_files_.find(file_object);
+                        if (it == open_files_.end() ||
+                            !path_matches(it->second))
+                            return;
+                        matched = it->second;
+                    }
+                    node &n = ensure_node(pid);
+                    ++n.counts.deletes;
+                    n.paths.insert(matched);
+                    return;
+                }
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.deletes;
@@ -259,6 +383,16 @@ namespace fw {
             }
 
             void on_close(std::uint32_t pid, std::uint64_t file_object) {
+                if (path_mode_) {
+                    const auto it = open_files_.find(file_object);
+                    if (it == open_files_.end()) return;
+                    if (path_matches(it->second)) {
+                        node &n = ensure_node(pid);
+                        ++n.counts.closes;
+                    }
+                    open_files_.erase(it);
+                    return;
+                }
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.closes;
@@ -272,8 +406,11 @@ namespace fw {
                 r.root_pid = root_pid_;
                 r.duration_ms = duration_ms;
                 r.events_seen = events_seen;
+                r.path_filter = path_filter_;
+                r.path_is_dir = path_is_dir_;
                 r.processes.reserve(procs_.size());
                 for (const auto &[pid, n] : procs_) {
+                    if (path_mode_ && !n.counts.any()) continue;
                     process_file_stats s;
                     s.pid = pid;
                     s.parent_pid = n.parent_pid;
@@ -304,8 +441,17 @@ namespace fw {
                 return it == procs_.end() ? nullptr : &it->second;
             }
 
+            node &ensure_node(std::uint32_t pid) {
+                return procs_.try_emplace(pid).first->second;
+            }
+
             std::uint32_t root_pid_ = 0;
             bool track_children_ = true;
+            std::wstring path_filter_;
+            bool path_is_dir_ = false;
+            bool path_mode_ = false;
+            // 非路径模式下的根进程列表：root_pid_ 在首位，随后是 extra_roots。
+            std::vector<std::uint32_t> roots_;
             std::unordered_map<std::uint32_t, node> procs_;
             std::vector<snapshot_entry> pending_;
             // FileObject 全局映射：Create 时写入，Close 时删除，用于还原路径。

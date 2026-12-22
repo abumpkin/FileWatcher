@@ -158,9 +158,12 @@ namespace fw {
 
         class session_core {
             public:
-            session_core(
-                std::uint32_t root_pid, bool track_children, std::size_t max)
-                : state(root_pid, track_children), max_events_(max) {}
+            session_core(std::uint32_t root_pid, bool track_children,
+                std::size_t max, const std::wstring &path_filter,
+                bool path_is_dir, const std::vector<std::uint32_t> &extra_roots)
+                : state(root_pid, track_children, path_filter, path_is_dir,
+                      extra_roots),
+                  max_events_(max) {}
             ~session_core();
 
             static std::expected<std::unique_ptr<session_core>, std::wstring>
@@ -310,6 +313,9 @@ namespace fw {
                 ev.create_options = create_options;
                 ev.create_attributes = create_attributes;
                 ev.share_access = share_access;
+                if (core.state.is_path_mode() &&
+                    (ev.path.empty() || !core.state.path_matches(ev.path)))
+                    return;
                 core.push_event(std::move(ev));
             }
 
@@ -367,16 +373,19 @@ namespace fw {
         std::expected<std::unique_ptr<session_core>, std::wstring>
         session_core::start(
             std::uint32_t root_pid, const monitor_options &options) {
+            const bool path_mode = !options.path_filter.empty();
             std::vector<snapshot_entry> entries;
             bool root_found = false;
             if (!collect_snapshot(entries, root_found, root_pid))
                 return std::unexpected(L"CreateToolhelp32Snapshot 失败");
-            if (!root_found)
+            if (!path_mode && !root_found)
                 return std::unexpected(
                     std::format(L"进程不存在: pid={}", root_pid));
 
-            auto core = std::make_unique<session_core>(
-                root_pid, options.track_children, options.max_events);
+            const std::uint32_t root = path_mode ? 0 : root_pid;
+            auto core = std::make_unique<session_core>(root,
+                options.track_children, options.max_events, options.path_filter,
+                options.path_is_dir, options.extra_roots);
             core->state.seed_snapshot(entries);
 
             static std::atomic<unsigned> counter{0};

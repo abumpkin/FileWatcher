@@ -1,4 +1,5 @@
 #include "etw_monitor.hpp"
+#include "exec_target.hpp"
 #include "file_users.hpp"
 
 #include <chrono>
@@ -11,8 +12,10 @@
 
 // 功能测试：
 //   1) find_file_users（Restart Manager，无需管理员）
-//   2) monitor_state 纯状态机：逐进程统计 + 进程树汇总（无需管理员）
-//   3) monitor_process_tree：非管理员必须快速失败并给出提权提示，不能挂住
+//   2) monitor_state 纯状态机：逐进程统计 + 进程树汇总 +
+//   路径/多根模式（无需管理员） 3)
+//   exec_target：路径规范化、目录判断、挂起启动与运行进程查找（无需管理员） 4)
+//   monitor_process_tree：非管理员必须快速失败并给出提权提示，不能挂住
 namespace {
 
     int failures = 0;
@@ -118,6 +121,152 @@ namespace {
                   t.renames == 1 && t.deletes == 1 && t.closes == 1 &&
                   t.read_bytes == 107 && t.write_bytes == 17,
             "tree aggregate totals");
+    }
+
+    void test_path_mode_state() {
+        fw::detail::monitor_state st(0, true, L"C:\\data\\", true);
+        check(st.is_path_mode(), "directory path mode enabled");
+        st.seed_snapshot({{100, 1, L"a.exe"}, {200, 100, L"b.exe"}});
+        st.on_create(100, 0x10, L"c:\\DATA\\x.txt");
+        st.on_write(100, 0x10, 5);
+        st.on_create(100, 0x11, L"C:\\data\\sub\\y.txt");
+        st.on_read(100, 0x11, 3);
+        st.on_create(200, 0x20, L"C:\\database\\z.txt");
+        st.on_create(300, 0x30, L"C:\\data\\x.txt");
+        st.on_close(100, 0x10);
+        const auto r = st.build_report(10);
+        check(r.path_filter == L"C:\\data", "report carries path filter");
+        const auto *p100 = find_proc(r, 100);
+        const auto *p200 = find_proc(r, 200);
+        const auto *p300 = find_proc(r, 300);
+        check(p100 != nullptr && p200 == nullptr && p300 != nullptr,
+            "only processes touching the path are reported");
+        if (p100) {
+            check(p100->counts.creates == 2 && p100->counts.writes == 1 &&
+                      p100->counts.reads == 1 && p100->counts.closes == 1 &&
+                      p100->counts.write_bytes == 5 &&
+                      p100->counts.read_bytes == 3,
+                "path mode counts matched operations only");
+            check(p100->paths.size() == 2, "path mode records matched paths");
+        }
+        check(r.tree_total.creates == 3 && r.tree_total.writes == 1 &&
+                  r.tree_total.reads == 1,
+            "path mode aggregate totals");
+
+        // 精确文件模式：不匹配同前缀的其他文件名
+        fw::detail::monitor_state file_st(0, true, L"C:\\data\\a.txt", false);
+        file_st.on_create(10, 1, L"C:\\data\\a.txt");
+        file_st.on_create(10, 2, L"C:\\data\\a.txt.bak");
+        file_st.on_create(10, 3, L"C:\\data\\a.txt\\nested");
+        const auto fr = file_st.build_report(1);
+        const auto *fp = find_proc(fr, 10);
+        check(fp != nullptr && fp->counts.creates == 1,
+            "file path mode only matches exact path");
+    }
+
+    void test_multi_root_state() {
+        fw::detail::monitor_state st(100, true, {}, false, {200});
+        st.seed_snapshot(
+            {{100, 1, L"a.exe"}, {110, 100, L"a_child.exe"}, {200, 1, L"b.exe"},
+                {210, 200, L"b_child.exe"}, {300, 1, L"other.exe"}});
+        st.on_create(110, 1, L"C:\\d\\a.txt");
+        st.on_create(210, 2, L"C:\\d\\b.txt");
+        st.on_create(300, 3, L"C:\\d\\c.txt");
+        const auto r = st.build_report(5);
+        check(r.root_pid == 100, "first root recorded in report");
+        const auto *p110 = find_proc(r, 110);
+        const auto *p210 = find_proc(r, 210);
+        check(
+            p110 != nullptr && p210 != nullptr && find_proc(r, 300) == nullptr,
+            "descendants of all roots included, unrelated excluded");
+        check(r.tree_total.creates == 2, "multi-root aggregate totals");
+        check(find_proc(r, 100) != nullptr && find_proc(r, 200) != nullptr,
+            "both roots reported");
+    }
+
+    void test_exec_target() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path dir =
+            fs::temp_directory_path(ec) /
+            ("fw_exec_" + std::to_string(::GetCurrentProcessId()));
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        const fs::path file = dir / "a.txt";
+        {
+            std::ofstream ofs(file);
+            ofs << "x";
+        }
+        check(fw::is_directory_path(dir.wstring()) &&
+                  !fw::is_directory_path(file.wstring()) &&
+                  !fw::is_directory_path((dir / "nope").wstring()),
+            "is_directory_path distinguishes dir/file/missing");
+
+        wchar_t self_buf[32768] = {};
+        const DWORD self_n = ::GetModuleFileNameW(nullptr, self_buf, 32768);
+        const std::wstring self(self_buf, self_n);
+        auto resolved = fw::resolve_launch_target(self);
+        check(resolved.has_value(), "resolve executable path");
+        if (resolved) {
+            check(::CompareStringOrdinal(resolved->exe_path.c_str(), -1,
+                      self.c_str(), -1, TRUE) == CSTR_EQUAL &&
+                      resolved->arguments.empty(),
+                "executable path resolved unchanged");
+        }
+
+        auto none = fw::find_running_processes((dir / "nope.exe").wstring());
+        check(none.has_value() && none->empty(),
+            "missing executable has no running instances");
+
+        auto self_running = fw::find_running_processes(self);
+        bool contains_self = false;
+        if (self_running) {
+            for (const auto p : *self_running) {
+                if (p == ::GetCurrentProcessId()) contains_self = true;
+            }
+        }
+        check(self_running.has_value() && !contains_self,
+            "current process excluded from running list");
+
+        const std::wstring cmd = L"C:\\Windows\\System32\\cmd.exe";
+        auto sp = fw::create_suspended_process(cmd, false);
+        check(sp.has_value(), "create suspended cmd.exe");
+        if (sp) {
+            const std::uint32_t pid = sp->pid;
+            check(pid != 0, "suspended process has pid");
+            auto found = fw::find_running_processes(cmd);
+            bool contains_pid = false;
+            if (found) {
+                for (const auto p : *found) {
+                    if (p == pid) contains_pid = true;
+                }
+            }
+            check(contains_pid, "suspended process found by image path");
+            HANDLE h =
+                ::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+            if (h != nullptr) {
+                check(::TerminateProcess(h, 1) != 0,
+                    "terminate suspended process");
+                ::WaitForSingleObject(h, 3000);
+                ::CloseHandle(h);
+            }
+        }
+
+        auto sp2 = fw::create_suspended_process(cmd, false);
+        check(sp2.has_value(), "create second suspended cmd.exe");
+        if (sp2) {
+            auto resumed = sp2->resume();
+            check(resumed.has_value(), "resume suspended process");
+            HANDLE h =
+                ::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, sp2->pid);
+            if (h != nullptr) {
+                ::TerminateProcess(h, 1);
+                ::WaitForSingleObject(h, 3000);
+                ::CloseHandle(h);
+            }
+        }
+
+        fs::remove_all(dir, ec);
     }
 
     void test_find_file_users() {
@@ -228,6 +377,9 @@ namespace {
 
 int main() {
     test_state_machine();
+    test_path_mode_state();
+    test_multi_root_state();
+    test_exec_target();
     test_find_file_users();
     test_monitor_bounded();
 

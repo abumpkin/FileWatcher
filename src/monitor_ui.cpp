@@ -2,6 +2,7 @@
 
 #include "detail_dialog.hpp"
 #include "etw_monitor.hpp"
+#include "exec_target.hpp"
 
 #include <Windows.h>
 #include <commctrl.h>
@@ -68,6 +69,10 @@ namespace fw {
             std::wstring initial_pid_text;
             bool initial_track_children = true;
             unsigned long auto_stop_ms = 0;
+            std::wstring path_filter;
+            bool path_is_dir = false;
+            std::vector<std::uint32_t> initial_extra_roots;
+            std::wstring launch_path;
 
             std::optional<monitor_session> session;
             bool running = false;
@@ -206,10 +211,13 @@ namespace fw {
 
         void update_controls(ui_state &st) {
             const BOOL idle = st.running ? FALSE : TRUE;
+            const bool path_mode = !st.path_filter.empty();
             const BOOL has_pid = ::GetWindowTextLengthW(st.pid_edit) > 0;
-            ::EnableWindow(st.pid_edit, idle);
-            ::EnableWindow(st.track_children, idle);
-            ::EnableWindow(st.start, idle && has_pid ? TRUE : FALSE);
+            ::EnableWindow(st.pid_edit, idle && !path_mode ? TRUE : FALSE);
+            ::EnableWindow(
+                st.track_children, idle && !path_mode ? TRUE : FALSE);
+            ::EnableWindow(
+                st.start, idle && (path_mode || has_pid) ? TRUE : FALSE);
             ::EnableWindow(st.stop, idle ? FALSE : TRUE);
         }
 
@@ -578,9 +586,25 @@ namespace fw {
             update_tab_titles(st);
         }
 
+        std::wstring base_window_title(const ui_state &st) {
+            if (!st.path_filter.empty())
+                return L"文件操作监控 - " + st.path_filter + L" - filewatcher";
+            return L"文件操作监控 - filewatcher";
+        }
+
         std::wstring describe_report(
             const monitor_report &r, bool running, std::uint64_t total_events) {
             const file_op_counts &t = r.tree_total;
+            if (!r.path_filter.empty()) {
+                return std::format(
+                    L"{} | 路径：{} | 耗时：{} ms | 进程：{} | 事件：{} | "
+                    L"创建 {} 读取 {} 写入 {} 重命名 {} 删除 {} 关闭 {} | "
+                    L"读 {} B 写 {} B",
+                    running ? L"监控中" : L"已停止", r.path_filter,
+                    r.duration_ms, r.processes.size(), total_events, t.creates,
+                    t.reads, t.writes, t.renames, t.deletes, t.closes,
+                    t.read_bytes, t.write_bytes);
+            }
             return std::format(
                 L"{} | PID：{} | 耗时：{} ms | 进程：{} | 事件：{} | "
                 L"创建 {} 读取 {} 写入 {} 重命名 {} 删除 {} 关闭 {} | "
@@ -608,7 +632,7 @@ namespace fw {
             st.has_auto_stop = false;
             set_status(
                 st, describe_report(report, false, st.total_events_received));
-            ::SetWindowTextW(st.hwnd, L"文件操作监控 - filewatcher");
+            ::SetWindowTextW(st.hwnd, base_window_title(st).c_str());
             update_controls(st);
         }
 
@@ -627,27 +651,67 @@ namespace fw {
 
         void start_monitoring(ui_state &st) {
             if (st.session) stop_monitoring(st);
-            wchar_t buf[64] = {};
-            ::GetWindowTextW(
-                st.pid_edit, buf, static_cast<int>(std::size(buf)));
+            const bool path_mode = !st.path_filter.empty();
             std::uint32_t pid = 0;
-            if (!parse_pid(buf, pid)) {
-                set_status(st, L"请输入有效的 PID（正整数）");
-                ::MessageBoxW(st.hwnd, L"PID 必须是大于 0 的整数。",
-                    L"无效的 PID", MB_OK | MB_ICONWARNING);
-                return;
+            if (!path_mode) {
+                wchar_t buf[64] = {};
+                ::GetWindowTextW(
+                    st.pid_edit, buf, static_cast<int>(std::size(buf)));
+                if (!parse_pid(buf, pid)) {
+                    set_status(st, L"请输入有效的 PID（正整数）");
+                    ::MessageBoxW(st.hwnd, L"PID 必须是大于 0 的整数。",
+                        L"无效的 PID", MB_OK | MB_ICONWARNING);
+                    return;
+                }
             }
 
             monitor_options options;
             options.track_children = ::SendMessageW(st.track_children,
                                          BM_GETCHECK, 0, 0) == BST_CHECKED;
-            auto started = monitor_session::start(pid, options);
+            std::optional<suspended_process> launched;
+            if (path_mode) {
+                options.path_filter = st.path_filter;
+                options.path_is_dir = st.path_is_dir;
+            }
+            else {
+                if (!st.launch_path.empty()) {
+                    auto sp = create_suspended_process(st.launch_path, false);
+                    if (!sp) {
+                        const std::wstring msg = L"启动进程失败：" + sp.error();
+                        set_status(st, msg);
+                        ::MessageBoxW(st.hwnd, msg.c_str(), L"启动进程失败",
+                            MB_OK | MB_ICONERROR);
+                        return;
+                    }
+                    pid = sp->pid;
+                    launched.emplace(std::move(*sp));
+                }
+                if (!st.initial_extra_roots.empty()) {
+                    options.extra_roots = st.initial_extra_roots;
+                    st.initial_extra_roots.clear();
+                }
+            }
+            auto started = monitor_session::start(path_mode ? 0 : pid, options);
             if (!started) {
                 const std::wstring msg = L"启动监控失败：" + started.error();
                 set_status(st, msg);
                 ::MessageBoxW(st.hwnd, msg.c_str(), L"启动监控失败",
                     MB_OK | MB_ICONERROR);
                 return;
+            }
+            if (launched) {
+                auto resumed = launched->resume();
+                if (!resumed) {
+                    const std::wstring msg =
+                        L"恢复进程运行失败：" + resumed.error();
+                    set_status(st, msg);
+                    ::MessageBoxW(st.hwnd, msg.c_str(), L"启动进程失败",
+                        MB_OK | MB_ICONERROR);
+                    return;
+                }
+                st.launch_path.clear();
+                const std::wstring pid_text = std::to_wstring(pid);
+                ::SetWindowTextW(st.pid_edit, pid_text.c_str());
             }
 
             st.session = std::move(*started);
@@ -667,10 +731,18 @@ namespace fw {
             }
             update_tab_titles(st);
 
-            const std::wstring title =
-                std::format(L"文件操作监控 - PID {} - filewatcher", pid);
-            ::SetWindowTextW(st.hwnd, title.c_str());
-            set_status(st, std::format(L"监控中 | PID：{} | 正在采集…", pid));
+            if (path_mode) {
+                ::SetWindowTextW(st.hwnd, base_window_title(st).c_str());
+                set_status(st, std::format(L"监控中 | 路径：{} | 正在采集…",
+                                   st.path_filter));
+            }
+            else {
+                const std::wstring title =
+                    std::format(L"文件操作监控 - PID {} - filewatcher", pid);
+                ::SetWindowTextW(st.hwnd, title.c_str());
+                set_status(
+                    st, std::format(L"监控中 | PID：{} | 正在采集…", pid));
+            }
 
             if (st.auto_stop_ms > 0) {
                 st.has_auto_stop = true;
@@ -809,6 +881,8 @@ namespace fw {
                     text = L"监控中，暂无事件…";
                 else if (st.has_started_once)
                     text = L"监控已停止，未捕获到事件";
+                else if (!st.path_filter.empty())
+                    text = L"点击「开始监控」监控该路径上的文件访问";
                 else
                     text = L"请输入 PID 并点击「开始监控」";
             }
@@ -1135,8 +1209,15 @@ namespace fw {
         ui_state st;
         st.dpi = ::GetDpiForSystem();
         if (st.dpi == 0) st.dpi = 96;
+        st.path_filter = options.path_filter;
+        st.path_is_dir = options.path_is_dir;
+        st.initial_extra_roots = options.extra_roots;
+        st.launch_path = options.launch_path;
         st.initial_pid_text =
-            options.has_pid ? std::to_wstring(options.initial_pid) : L"";
+            !options.path_filter.empty()
+                ? options.path_filter
+                : (options.has_pid ? std::to_wstring(options.initial_pid)
+                                   : L"");
         st.initial_track_children = options.track_children;
         st.auto_stop_ms = options.auto_stop_ms;
 
@@ -1155,8 +1236,8 @@ namespace fw {
         ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
         const int x = work.left + ((work.right - work.left) - w) / 2;
         const int y = work.top + ((work.bottom - work.top) - h) / 2;
-        st.hwnd = ::CreateWindowExW(0, wc.lpszClassName,
-            L"文件操作监控 - filewatcher",
+        const std::wstring initial_title = base_window_title(st);
+        st.hwnd = ::CreateWindowExW(0, wc.lpszClassName, initial_title.c_str(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, nullptr, nullptr,
             wc.hInstance, &st);
         if (st.hwnd == nullptr) {
@@ -1168,7 +1249,10 @@ namespace fw {
 
         ::ShowWindow(st.hwnd, SW_SHOWNORMAL);
         ::UpdateWindow(st.hwnd);
-        if (options.has_pid && options.initial_pid != 0) {
+        const bool auto_start = (options.has_pid && options.initial_pid != 0) ||
+                                !options.path_filter.empty() ||
+                                !options.launch_path.empty();
+        if (auto_start) {
             start_monitoring(st);
         }
         else {

@@ -18,6 +18,13 @@ namespace fw {
     struct monitor_options {
         bool track_children = true;      // false 时只统计目标进程本身
         std::size_t max_events = 200000; // 事件明细队列上限，超出丢弃最旧的
+        // 非空时进入路径监控模式：忽略 root_pid，统计所有进程中触及该
+        // 路径（path_is_dir 为 true 时含其下整棵子树）的文件操作。
+        std::wstring path_filter;
+        bool path_is_dir = false;
+        // 额外的根进程（如 --existing 匹配到多个进程）：每个根及其后代
+        // 都纳入统计；root_pid 仍作为报告里的主根。
+        std::vector<std::uint32_t> extra_roots;
     };
 
     // 一次 ETW 监控会话（Microsoft-Windows-Kernel-Process +

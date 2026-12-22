@@ -4,6 +4,8 @@ add_library(fw STATIC
   win_util.cpp
   file_users.cpp
   etw_monitor.cpp
+  exec_target.cpp
+  shell_menu.cpp
   detail_dialog.cpp
   users_ui.cpp
   monitor_ui.cpp)

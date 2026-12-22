@@ -1,12 +1,15 @@
 #include "etw_monitor.hpp"
+#include "exec_target.hpp"
 #include "file_users.hpp"
 #include "monitor_ui.hpp"
+#include "shell_menu.hpp"
 #include "users_ui.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <format>
+#include <optional>
 #include <print>
 #include <string>
 #include <thread>
@@ -15,7 +18,9 @@
 
 // 命令行入口：
 //   fwcli users [<文件或目录路径>] [--json | --interface]
-//   fwcli monitor [--pid <pid>] [options] [--interface]
+//   fwcli manage <add|remove|status> [--json]
+//   fwcli monitor [--pid <pid> | --path <路径> | --launch <程序> | --existing
+//   <程序>] [选项] [--interface]
 //
 // 打印边界仍然只用窄格式串（MSVC <print> 没有宽 format_string 重载），
 // 库内部错误串是宽字符，在这里统一转 UTF-8。
@@ -122,14 +127,32 @@ namespace {
         std::println(stderr,
             "usage:\n"
             "  fwcli users [<file|dir>] [--json | --interface]\n"
-            "  fwcli monitor [--pid <pid>] [options] [--interface]\n"
+            "  fwcli manage <add|remove|status> [--json]\n"
+            "  fwcli monitor [--pid <pid> | --path <file|dir> | "
+            "--launch <exe|lnk> | --existing <exe|lnk>] [options] "
+            "[--interface]\n"
             "users options:\n"
             "  --json                JSON output\n"
             "  --interface, --gui    open the Win32 window (path optional; "
             "browse holders and terminate the selected process)\n"
+            "manage:\n"
+            "  add                   add Explorer context-menu items: "
+            "users / monitor-path (files and folders), launch-monitor and "
+            "existing-monitor (executables and shortcuts); repairs broken or "
+            "stale entries\n"
+            "  remove                remove those context-menu items\n"
+            "  status                show whether the menu items are "
+            "installed and valid\n"
+            "  --json                JSON output\n"
             "monitor options:\n"
             "  --interface, --gui    open the Win32 window (events and "
-            "paths tabs; --pid optional)\n"
+            "paths tabs; --pid/--path/--launch/--existing optional)\n"
+            "  --path <file|dir>     monitor operations touching this file or "
+            "directory tree (all processes; ignores --pid)\n"
+            "  --launch <exe|lnk>    start the program suspended and monitor "
+            "its process tree from the beginning\n"
+            "  --existing <exe|lnk>  monitor the running process(es) matching "
+            "this program (all matching instances become roots)\n"
             "  --duration <ms>       one-shot: monitor duration (default 2000; "
             "0=>1000)\n"
             "                       with --follow: stop after ms (default: "
@@ -224,6 +247,85 @@ namespace {
         return 0;
     }
 
+    const char *state_name(fw::shell_menu_state state) {
+        switch (state) {
+        case fw::shell_menu_state::absent:
+            return "absent";
+        case fw::shell_menu_state::ok:
+            return "ok";
+        case fw::shell_menu_state::broken:
+            return "broken";
+        }
+        return "unknown";
+    }
+
+    int run_manage(const std::vector<std::wstring> &args) {
+        bool json = false;
+        std::wstring action;
+        for (size_t i = 2; i < args.size(); ++i) {
+            const std::wstring &a = args[i];
+            if (a == L"--json")
+                json = true;
+            else if (a.starts_with(L"--"))
+                return print_usage();
+            else if (action.empty())
+                action = a;
+            else
+                return print_usage();
+        }
+        fw::shell_menu_action act;
+        if (action == L"add")
+            act = fw::shell_menu_action::add;
+        else if (action == L"remove")
+            act = fw::shell_menu_action::remove;
+        else if (action == L"status")
+            act = fw::shell_menu_action::query;
+        else
+            return print_usage();
+
+        const fw::shell_menu_options opts;
+        auto res = fw::apply_shell_menu(act, opts);
+        if (!res) {
+            std::println(stderr, "error: {}", to_utf8(res.error()));
+            return 1;
+        }
+        const fw::shell_menu_report &r = *res;
+        const char *root_text =
+            opts.root == HKEY_CURRENT_USER ? "HKCU" : "HKEY";
+        if (json) {
+            std::print("{{\"root\":\"{}\",\"changed\":{},\"entries\":[",
+                root_text, r.changed ? "true" : "false");
+            for (size_t i = 0; i < r.entries.size(); ++i) {
+                const auto &e = r.entries[i];
+                std::print(
+                    "{}{{\"target\":\"{}\",\"verb\":\"{}\",\"label\":\"{}\","
+                    "\"key\":\"{}\",\"state\":\"{}\",\"action\":\"{}\","
+                    "\"command\":\"{}\",\"issue\":\"{}\"}}",
+                    i == 0 ? "" : ",", to_utf8(e.target),
+                    json_escape(to_utf8(e.verb)), json_escape(to_utf8(e.label)),
+                    json_escape(to_utf8(e.key)), state_name(e.state),
+                    to_utf8(e.action), json_escape(to_utf8(e.command)),
+                    json_escape(to_utf8(e.issue)));
+            }
+            std::println("]}}");
+        }
+        else {
+            for (const auto &e : r.entries) {
+                const std::string status =
+                    e.action.empty() ? state_name(e.state) : to_utf8(e.action);
+                std::println(
+                    "{} ({}): {}", to_utf8(e.target), to_utf8(e.label), status);
+                std::println("  key: {}\\{}", root_text, to_utf8(e.key));
+                std::println("  verb: {}", to_utf8(e.verb));
+                if (!e.command.empty())
+                    std::println("  command: {}", to_utf8(e.command));
+                if (!e.issue.empty())
+                    std::println("  issue: {}", to_utf8(e.issue));
+            }
+        }
+        return 0;
+    }
+
     void print_event_text(const fw::monitor_event &e) {
         const std::string iso = format_etw_time(e.timestamp);
         const std::string when = iso.empty() ? "-" : iso;
@@ -283,8 +385,18 @@ namespace {
     }
 
     void print_report_text(const fw::monitor_report &r, bool show_paths) {
-        std::println("root_pid={} duration_ms={} events_seen={} processes={}",
-            r.root_pid, r.duration_ms, r.events_seen, r.processes.size());
+        if (!r.path_filter.empty()) {
+            std::println(
+                "path={} type={} root_pid={} duration_ms={} events_seen={} "
+                "processes={}",
+                to_utf8(r.path_filter), r.path_is_dir ? "directory" : "file",
+                r.root_pid, r.duration_ms, r.events_seen, r.processes.size());
+        }
+        else {
+            std::println(
+                "root_pid={} duration_ms={} events_seen={} processes={}",
+                r.root_pid, r.duration_ms, r.events_seen, r.processes.size());
+        }
         for (const auto &p : r.processes) {
             std::println(
                 "pid={} parent={} image={} creates={} reads={} writes={} "
@@ -300,11 +412,20 @@ namespace {
             }
         }
         const auto &t = r.tree_total;
-        std::println(
-            "TOTAL pid={} (tree) creates={} reads={} writes={} renames={} "
-            "deletes={} closes={} read_bytes={} write_bytes={}",
-            r.root_pid, t.creates, t.reads, t.writes, t.renames, t.deletes,
-            t.closes, t.read_bytes, t.write_bytes);
+        if (!r.path_filter.empty()) {
+            std::println(
+                "TOTAL path={} creates={} reads={} writes={} renames={} "
+                "deletes={} closes={} read_bytes={} write_bytes={}",
+                to_utf8(r.path_filter), t.creates, t.reads, t.writes, t.renames,
+                t.deletes, t.closes, t.read_bytes, t.write_bytes);
+        }
+        else {
+            std::println(
+                "TOTAL pid={} (tree) creates={} reads={} writes={} "
+                "renames={} deletes={} closes={} read_bytes={} write_bytes={}",
+                r.root_pid, t.creates, t.reads, t.writes, t.renames, t.deletes,
+                t.closes, t.read_bytes, t.write_bytes);
+        }
     }
 
     void print_report_json_fields(const fw::monitor_report &r,
@@ -336,6 +457,11 @@ namespace {
                    "\"closes\":{},\"read_bytes\":{},\"write_bytes\":{}}}",
             t.creates, t.reads, t.writes, t.renames, t.deletes, t.closes,
             t.read_bytes, t.write_bytes);
+        if (!r.path_filter.empty()) {
+            std::print(",\"path_filter\":\"{}\",\"path_is_dir\":{}",
+                json_escape(to_utf8(r.path_filter)),
+                r.path_is_dir ? "true" : "false");
+        }
         if (events != nullptr) {
             std::print(",\"events\":[");
             for (size_t i = 0; i < events->size(); ++i) {
@@ -350,6 +476,9 @@ namespace {
     int run_monitor(const std::vector<std::wstring> &args) {
         std::uint32_t pid = 0;
         bool has_pid = false;
+        std::wstring path_arg;
+        std::wstring launch_arg;
+        std::wstring existing_arg;
         unsigned long duration_ms = 2000;
         bool has_duration = false;
         bool follow = false;
@@ -370,6 +499,15 @@ namespace {
                 catch (...) {
                     return print_usage();
                 }
+            }
+            else if (a == L"--path" && i + 1 < args.size()) {
+                path_arg = args[++i];
+            }
+            else if (a == L"--launch" && i + 1 < args.size()) {
+                launch_arg = args[++i];
+            }
+            else if (a == L"--existing" && i + 1 < args.size()) {
+                existing_arg = args[++i];
             }
             else if (a == L"--duration" && i + 1 < args.size()) {
                 try {
@@ -410,22 +548,83 @@ namespace {
                 return print_usage();
             }
         }
+        const int modes = (has_pid ? 1 : 0) + (!path_arg.empty() ? 1 : 0) +
+                          (!launch_arg.empty() ? 1 : 0) +
+                          (!existing_arg.empty() ? 1 : 0);
+        if (modes > 1) return print_usage();
+
         if (use_ui) {
             fw::monitor_ui_options ui;
             ui.has_pid = has_pid;
             ui.initial_pid = pid;
             ui.track_children = track_children;
             if (has_duration && duration_ms > 0) ui.auto_stop_ms = duration_ms;
+            if (!path_arg.empty()) {
+                ui.path_filter = fw::absolute_path(path_arg);
+                ui.path_is_dir = fw::is_directory_path(ui.path_filter);
+            }
+            if (!launch_arg.empty()) ui.launch_path = launch_arg;
+            if (!existing_arg.empty()) {
+                auto pids = fw::find_running_processes(existing_arg);
+                if (!pids) {
+                    std::println(stderr, "error: {}", to_utf8(pids.error()));
+                    return 1;
+                }
+                if (pids->empty()) {
+                    std::println(stderr, "error: 没有正在运行的进程: {}",
+                        to_utf8(existing_arg));
+                    return 1;
+                }
+                ui.has_pid = true;
+                ui.initial_pid = (*pids)[0];
+                ui.extra_roots.assign(pids->begin() + 1, pids->end());
+            }
             return fw::run_monitor_interface(ui);
         }
-        if (!has_pid) return print_usage();
+        if (modes == 0) return print_usage();
 
         fw::monitor_options options;
         options.track_children = track_children;
+        std::optional<fw::suspended_process> launched;
+        if (!path_arg.empty()) {
+            options.path_filter = fw::absolute_path(path_arg);
+            options.path_is_dir = fw::is_directory_path(options.path_filter);
+            pid = 0;
+        }
+        else if (!launch_arg.empty()) {
+            auto sp = fw::create_suspended_process(launch_arg, false);
+            if (!sp) {
+                std::println(stderr, "error: {}", to_utf8(sp.error()));
+                return 1;
+            }
+            pid = sp->pid;
+            launched.emplace(std::move(*sp));
+        }
+        else if (!existing_arg.empty()) {
+            auto pids = fw::find_running_processes(existing_arg);
+            if (!pids) {
+                std::println(stderr, "error: {}", to_utf8(pids.error()));
+                return 1;
+            }
+            if (pids->empty()) {
+                std::println(stderr, "error: 没有正在运行的进程: {}",
+                    to_utf8(existing_arg));
+                return 1;
+            }
+            pid = (*pids)[0];
+            options.extra_roots.assign(pids->begin() + 1, pids->end());
+        }
         auto session = fw::monitor_session::start(pid, options);
         if (!session) {
             std::println(stderr, "error: {}", to_utf8(session.error()));
             return 1;
+        }
+        if (launched) {
+            auto resumed = launched->resume();
+            if (!resumed) {
+                std::println(stderr, "error: {}", to_utf8(resumed.error()));
+                return 1;
+            }
         }
 
         if (!follow) {
@@ -526,6 +725,7 @@ int wmain(int argc, wchar_t **argv) {
         args.emplace_back(argv[i]);
     if (args.size() < 2) return print_usage();
     if (args[1] == L"users") return run_users(args);
+    if (args[1] == L"manage") return run_manage(args);
     if (args[1] == L"monitor") return run_monitor(args);
     return print_usage();
 }

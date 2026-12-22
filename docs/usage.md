@@ -1,11 +1,12 @@
 # filewatcher 用户使用说明
 
-`fwcli` 是 filewatcher 的命令行工具，目前提供两个子命令：
+`fwcli` 是 filewatcher 的命令行工具，目前提供三个子命令：
 
 | 子命令 | 作用 |
 |---|---|
 | `users <file\|dir>` | 查询某个文件或文件夹当前正被哪些进程占用；加 `--interface` 打开可视化窗口 |
-| `monitor --pid <pid>` | 按进程树（目标进程 + 全部子进程）监控文件操作行为，输出逐进程统计与整树汇总；加 `--interface` 打开可视化窗口 |
+| `manage <add\|remove\|status>` | 在资源管理器右键菜单中为文件和文件夹添加（含修复）或移除「查看占用」「监控文件访问」，为可执行文件和快捷方式添加（含修复）或移除「启动并监视文件访问」「监视现有进程文件访问」，`status` 查看当前状态 |
+| `monitor --pid <pid>` | 按进程树（目标进程 + 全部子进程）监控文件操作行为，输出逐进程统计与整树汇总；另支持 `--path <文件\|目录>`、`--launch <程序\|快捷方式>`、`--existing <程序\|快捷方式>`；加 `--interface` 打开可视化窗口 |
 
 仅支持 Windows x64。`fwcli.exe` 内嵌 UAC 清单（`requireAdministrator`），启动时会请求管理员权限。
 
@@ -44,7 +45,8 @@ scripts\msvc.bat cmake --build build
 
 ```text
 fwcli users [<file|dir>] [--json | --interface]
-fwcli monitor [--pid <pid>] [options] [--interface]
+fwcli manage <add|remove|status> [--json]
+fwcli monitor [--pid <pid> | --path <file|dir> | --launch <exe|lnk> | --existing <exe|lnk>] [options] [--interface]
 ```
 
 `users` 选项：
@@ -139,6 +141,64 @@ fwcli.exe users "C:\temp\report.xlsx" --gui
 - 界面使用系统 DPI 缩放与消息字体；未做暗色主题适配。
 - 退出码：关闭窗口正常退出为 `0`；窗口创建失败为 `1`。
 
+## `manage`：管理资源管理器右键菜单
+
+```bat
+:: 添加（或修复）全部菜单项
+fwcli.exe manage add
+
+:: 移除全部菜单项
+fwcli.exe manage remove
+
+:: 查看当前状态（JSON 输出）
+fwcli.exe manage status --json
+```
+
+| 动作 | 说明 |
+|---|---|
+| `add` | 写入全部菜单项；不存在则创建（`created`），已存在但显示名/命令不一致、指向旧程序或带禁用值时重写修复（`repaired`），已正确则不动（`unchanged`） |
+| `remove` | 删除全部菜单项（`removed`）；不存在时视为成功（`absent`） |
+| `status` | 只检查不改写：每项为 `ok` / `broken`（附 `issue` 原因）/ `absent` |
+
+菜单项（共 8 条注册表键）：
+
+| 菜单显示名 | 右键对象（文件类） | 写入位置（当前用户，无需管理员权限） | `command` 子键默认值 |
+|---|---|---|---|
+| 查看占用 | 文件 / 文件夹 | `HKCU\Software\Classes\*\shell\FileWatcherUsers`、`...\Directory\shell\FileWatcherUsers` | `"<当前 fwcli.exe 全路径>" users "%1" --interface` |
+| 监控文件访问 | 文件 / 文件夹 | `HKCU\Software\Classes\*\shell\FileWatcherMonitor`、`...\Directory\shell\FileWatcherMonitor` | `"<当前 fwcli.exe 全路径>" monitor --path "%1" --interface` |
+| 启动并监视文件访问 | 可执行文件 / 快捷方式 | `HKCU\Software\Classes\exefile\shell\FileWatcherLaunchMonitor`、`...\lnkfile\shell\FileWatcherLaunchMonitor` | `"<当前 fwcli.exe 全路径>" monitor --launch "%1" --interface` |
+| 监视现有进程文件访问 | 可执行文件 / 快捷方式 | `HKCU\Software\Classes\exefile\shell\FileWatcherExistingMonitor`、`...\lnkfile\shell\FileWatcherExistingMonitor` | `"<当前 fwcli.exe 全路径>" monitor --existing "%1" --interface` |
+
+菜单显示名写在键默认值与 `MUIVerb`。点击菜单项会以管理员身份启动 `fwcli.exe`（因 `fwcli.exe` 内嵌 `requireAdministrator` 清单，会弹 UAC），分别打开占用查询窗口或对应模式的监控窗口（`--path` 监控该文件/目录上的所有文件访问，`--launch` 以挂起方式启动目标程序再恢复、从头监控其进程树，`--existing` 监控已在运行的同名进程）。`add` 会用**运行时的 fwcli.exe 路径**写入命令：移动或重新部署 `fwcli.exe` 后重新执行一次 `fwcli.exe manage add` 即可修复为最新路径。写入的 `HKCU` 是触发 UAC 提权的账号的注册表；如果当前用户与提权账号不同，菜单项会出现在提权账号下。也正因 `fwcli.exe` 带 UAC 清单，执行 `manage` 本身同样会弹 UAC（虽然写 HKCU 不需要管理员权限）。
+
+文本输出示例：
+
+```text
+file (查看占用): created
+  key: HKCU\Software\Classes\*\shell\FileWatcherUsers
+  verb: FileWatcherUsers
+  command: "C:\tools\fwcli.exe" users "%1" --interface
+directory (查看占用): created
+  key: HKCU\Software\Classes\Directory\shell\FileWatcherUsers
+  verb: FileWatcherUsers
+  command: "C:\tools\fwcli.exe" users "%1" --interface
+file (监控文件访问): created
+  key: HKCU\Software\Classes\*\shell\FileWatcherMonitor
+  verb: FileWatcherMonitor
+  command: "C:\tools\fwcli.exe" monitor --path "%1" --interface
+...
+```
+
+`status` 时首行为状态（`ok` / `broken` / `absent`），`broken` 时多一行 `issue:` 说明原因（如显示名不一致、命令指向旧程序、存在 `LegacyDisable` 等）。
+
+JSON 输出示例（每项含 `target`、`verb`、`label`、`key`、`state`、`action`、`command`、`issue`）：
+
+```json
+{"root":"HKCU","changed":true,"entries":[{"target":"file","verb":"FileWatcherUsers","label":"查看占用","key":"Software\\Classes\\*\\shell\\FileWatcherUsers","state":"ok","action":"created","command":"\"C:\\tools\\fwcli.exe\" users \"%1\" --interface","issue":""},{"target":"directory","verb":"FileWatcherUsers","label":"查看占用","key":"Software\\Classes\\Directory\\shell\\FileWatcherUsers","state":"ok","action":"created","command":"\"C:\\tools\\fwcli.exe\" users \"%1\" --interface","issue":""}]}
+```
+
+Windows 11 的经典 `shell` 动词位于「显示更多选项」（Shift+F10）二级菜单中。
+
 ## `monitor`：按进程树监控文件操作
 
 ```bat
@@ -153,6 +213,16 @@ fwcli.exe monitor --pid 1234 --follow --duration 10000 --interval 500 --json
 
 :: 只统计目标进程本身，不纳入子进程
 fwcli.exe monitor --pid 1234 --no-children --paths
+
+:: 监控某个文件或目录（含整棵子树）上的所有进程文件访问
+fwcli.exe monitor --path "C:\temp\report.xlsx"
+fwcli.exe monitor --path "C:\temp" --follow --events
+
+:: 以挂起方式启动程序（支持 .lnk 快捷方式），先建好 ETW 会话再恢复运行
+fwcli.exe monitor --launch "C:\Program Files\app\app.exe"
+
+:: 监控已在运行的进程（按映像全路径匹配，支持 .lnk；多个实例全部作为根进程）
+fwcli.exe monitor --existing "C:\Program Files\app\app.exe"
 ```
 
 参数：
@@ -160,7 +230,10 @@ fwcli.exe monitor --pid 1234 --no-children --paths
 | 参数 | 说明 |
 |---|---|
 | `--pid <pid>` | 要监控的根进程 PID；加 `--interface` 时可省略，在窗口里输入 |
-| `--interface` / `--gui` | 打开 Win32 桌面窗口，用「事件」「路径」两个选项卡实时展示；与 `--duration` 同时传入时到时长后自动停止监控，与 `--pid` 同时传入时立即开始监控 |
+| `--path <file\|dir>` | 路径监控模式：忽略 `--pid`，统计**所有进程**触及该文件（精确匹配）或该目录下子树（含其下任意子路径）的文件操作；路径不存在也可以开始监控。与 `--pid`/`--launch`/`--existing` 互斥 |
+| `--launch <exe\|lnk>` | 用 `CREATE_SUSPENDED` 启动目标程序（`.lnk` 会解析快捷方式的目标、参数与起始目录），先启动 ETW 会话再恢复运行，避免漏掉进程早期的文件操作；与 `--pid`/`--path`/`--existing` 互斥 |
+| `--existing <exe\|lnk>` | 查找当前正在运行、映像路径与目标一致的其他进程（排除当前进程），每个匹配实例及其后代都纳入统计；找不到进程时报错 `error: 没有正在运行的进程: <路径>` |
+| `--interface` / `--gui` | 打开 Win32 桌面窗口，用「事件」「路径」两个选项卡实时展示；与 `--duration` 同时传入时到时长后自动停止监控，与 `--pid`/`--path`/`--launch`/`--existing` 同时传入时立即开始监控 |
 | `--duration <ms>` | 单次模式：监控时长（毫秒），默认 `2000`，传入 `0` 按 `1000` 处理；持续模式：到时长后自动停止（不配 `--follow` 时不生效；配 `--follow` 且为 `0` 表示不限时长）；`--interface` 下作用于自动停止计时 |
 | `--follow` / `--continuous` | 持续模式：一直监控直到 `Ctrl+C` 或 `--duration` 到期 |
 | `--interval <ms>` | 持续模式下的快照输出间隔，默认 `1000`；`0` 表示不打印周期快照，只在最终输出一次 |
@@ -253,6 +326,8 @@ JSON 输出：
 - Kernel-File 的 Read / Write / Close 等事件本身不带文件名，路径通过 `FileObject` 与 `Create` / `Rename` / `Delete` 事件关联还原；NT 设备路径（如 `\Device\HarddiskVolume3\...`）会转成盘符路径（如 `C:\...`），映射不到时保留原样。
 - 若只有读/写等事件而监控期间没有看到对应的 Create/打开事件，该操作仍然计数并计入字节数，但不会出现在 `paths` 列表里。
 - 根进程不存在时报错 `error: 进程不存在: pid=<pid>`。
+- `--path` 模式下只统计触及该路径的操作：进程列表只包含至少有一次匹配操作的进程，报告首行变为 `path=<路径> type=<directory|file> root_pid=0 ...`，`TOTAL` 行同样以 `path=` 开头。匹配忽略大小写，目录模式要求路径分隔处边界一致（`C:\data` 不会匹配 `C:\database\x.txt`）。
+- `--existing` 匹配到多个进程时，第一个 PID 作为报告 `root_pid`，其余作为额外根进程，各自的后代都纳入统计。
 
 ### 权限错误示例
 
@@ -275,6 +350,11 @@ fwcli.exe monitor --pid 1234 --duration 5000 --interface
 
 :: 只监控目标进程本身（不纳入子进程）
 fwcli.exe monitor --pid 1234 --no-children --gui
+
+:: 启动即可用路径 / 启动 / 现有进程模式打开并自动开始监控
+fwcli.exe monitor --path "C:\temp" --interface
+fwcli.exe monitor --launch "C:\Program Files\app\app.exe" --interface
+fwcli.exe monitor --existing "C:\Program Files\app\app.exe" --interface
 ```
 
 打开一个原生 Win32 窗口，使用多选项卡分离展示事件明细与路径：
@@ -297,7 +377,8 @@ fwcli.exe monitor --pid 1234 --no-children --gui
 界面与操作逻辑：
 
 - **顶部控制栏**：PID 输入框（仅允许数字）、「包含子进程」复选框（对应 `--no-children` 的反向，默认勾选）、「开始监控」「停止监控」按钮、「自动滚动事件」复选框（默认勾选）、状态栏。监控进行中 PID 输入框与「包含子进程」被禁用，只能点「停止监控」。
-- **启动方式**：带 `--pid` 打开时窗口建立后自动开始监控；不带 PID 时等待用户输入 PID 并点击「开始监控」。带 `--duration <ms>` 时开始监控后经过该毫秒数自动停止，状态栏与标题随之更新。
+- **启动方式**：带 `--pid` / `--path` / `--launch` / `--existing` 打开时窗口建立后自动开始监控；不带任何模式时等待用户输入 PID 并点击「开始监控」。带 `--duration <ms>` 时开始监控后经过该毫秒数自动停止，状态栏与标题随之更新。
+- **路径模式**：`--path` 下 PID 输入框改为显示被监控的路径并禁用，「包含子进程」禁用（路径模式统计所有进程），标题与状态栏显示路径；`--launch` 启动时 PID 输入框自动填入新进程 PID 并切回普通 PID 模式；`--existing` 匹配多个进程时全部作为根进程。
 - **事件选项卡**：实时展示 `monitor_event` 明细，共 19 列：`时间 / 类型 / 操作 / PID / 线程(父PID) / 文件句柄 / 文件键 / 进程 / 大小 / 偏移 / IO标志 / Extra标志 / 信息类 / 附加信息 / 创建选项 / 共享 / 属性 / 路径 / 说明`。`进程启动` 事件在「线程/父PID」列显示 `父 <pid>`，文件句柄显示 `-`，大小/偏移为空；文件操作显示 Kernel-File 的 `FileObject` 十六进制句柄；读取/写入显示字节数、偏移与 `IOFlags`；`create` 显示 `CreateOptions` / `ShareAccess` / `CreateAttributes`（按位解码出标志名，如 `0x4020 OPEN_REPARSE_POINT|...`）；`set_delete`/`rename`/`delete` 显示 `InfoClass`（带 `File*Information` 名称）与 `ExtraInformation`。时间按本地时间显示，带毫秒。
 - **「说明」列**：`路径` 为空时解释原因——Kernel-File 的 read/write/close/set_delete 等事件不带文件名，路径靠 `FileObject` 与监控期间看到的 Create/Rename/Delete 事件关联；若对应句柄在监控开始前就已打开（没看到 Create），就会给出「路径未知：句柄在监控开始前已打开…」之类的说明；路径能关联到时该列为 `-`。
 - **路径选项卡**：按进程汇总去重后的路径（来自 `monitor_report.processes[].paths`），列为 `PID / 进程 / 路径`，随每次 200ms 刷新同步更新。
@@ -318,4 +399,4 @@ ctest --test-dir build-vs -C Release --output-on-failure
 scripts\msvc.bat ctest --test-dir build --output-on-failure
 ```
 
-`fwtests` 覆盖目录变更监听占位实现；`fwfeature_tests` 覆盖文件/目录占用查询（含取消与目录扫描上限路径）、ETW 状态机统计与进程树规则、非管理员有界失败路径。ETW 的端到端采集需要管理员权限；`monitor --interface` 的界面启动、事件与路径选项卡数据接收、自动停止及关闭流程已在本机以管理员权限手动验证。
+`fwtests` 覆盖目录变更监听占位实现；`fwfeature_tests` 覆盖文件/目录占用查询（含取消与目录扫描上限路径）、ETW 状态机统计与进程树规则、路径监控/多根进程状态机、`exec_target`（路径规范化、目录判断、挂起启动与运行进程查找）、非管理员有界失败路径；`fwmenu_tests` 覆盖右键菜单项的添加/幂等/修复/移除（只写临时注册表键并在结束时清理）。ETW 的端到端采集需要管理员权限；`monitor --interface` 的界面启动、事件与路径选项卡数据接收、自动停止及关闭流程已在本机以管理员权限手动验证。

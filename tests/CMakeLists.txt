@@ -12,3 +12,10 @@ target_link_libraries(fwfeature_tests PRIVATE fw)
 
 add_test(NAME file_users_and_etw_bounded COMMAND fwfeature_tests)
 set_tests_properties(file_users_and_etw_bounded PROPERTIES TIMEOUT 30)
+
+add_executable(fwmenu_tests
+  shell_menu_tests.cpp)
+target_link_libraries(fwmenu_tests PRIVATE fw)
+
+add_test(NAME shell_menu_bounded COMMAND fwmenu_tests)
+set_tests_properties(shell_menu_bounded PROPERTIES TIMEOUT 30)

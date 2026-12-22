@@ -411,8 +411,8 @@ namespace fw {
             ::AppendMenuW(menu, MF_STRING, IDC_REFRESH, L"刷新(&R)");
             const bool can_kill = !st.querying && has_selection(st);
             const bool can_refresh = !st.querying && !st.path.empty();
-            ::EnableMenuItem(
-                menu, IDC_SHOW_DETAIL, can_kill ? MF_ENABLED : MF_GRAYED);
+            ::EnableMenuItem(menu, IDC_SHOW_DETAIL,
+                has_selection(st) ? MF_ENABLED : MF_GRAYED);
             ::EnableMenuItem(menu, IDC_KILL, can_kill ? MF_ENABLED : MF_GRAYED);
             ::EnableMenuItem(
                 menu, IDC_REFRESH, can_refresh ? MF_ENABLED : MF_GRAYED);

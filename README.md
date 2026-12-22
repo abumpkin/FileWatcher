@@ -4,8 +4,11 @@
 
 > 状态：技术栈已定 —— C++23 / MSVC / CMake，只做 Windows。已有两个功能：
 > 查询某个文件或文件夹正被哪些进程使用（`fwcli users <文件|目录>`，支持文本 / JSON /
-> `--interface` Win32 图形界面并终止占用进程），以及按进程树监控文件操作
-> （`fwcli monitor --pid <pid>`，支持 `--interface` Win32 图形界面，ETW 需要管理员权限，`fwcli` 以管理员清单构建，启动会弹 UAC）。`watcher.*` 仍是占位实现。
+> `--interface` Win32 图形界面并终止占用进程），通过 `fwcli manage add|remove|status`
+> 在资源管理器右键菜单中添加（含修复）或移除四项菜单：文件和文件夹的「查看占用」「监控文件访问」
+> （`--path`），可执行文件和快捷方式的「启动并监视文件访问」（`--launch`）「监视现有进程文件访问」
+> （`--existing`），以及按进程树监控文件操作
+> （`fwcli monitor --pid <pid>` / `--path` / `--launch` / `--existing`，支持 `--interface` Win32 图形界面，ETW 需要管理员权限，`fwcli` 以管理员清单构建，启动会弹 UAC）。`watcher.*` 仍是占位实现。
 > 构建与测试命令见 `CLAUDE.md` 的「常用命令」。
 
 ## Claude Code 配置
@@ -25,6 +28,6 @@
 
 ## 文档
 
-- [用户使用说明](docs/usage.md) —— `fwcli` 的构建、权限、`users` / `monitor` 子命令用法与输出说明
+- [用户使用说明](docs/usage.md) —— `fwcli` 的构建、权限、`users` / `manage` / `monitor` 子命令用法与输出说明
 - [环境与工具链结论](docs/environment.md) —— MSVC 工具链实测、vcvars64 的五个坑、clangd/IntelliSense；
   `CLAUDE.md` 只留硬结论摘要，细节在这里
