@@ -1,33 +1,96 @@
 # filewatcher
 
-监听文件系统变化并作出响应。
+Windows 上的文件占用排查 + 文件访问监控 + 文件系统变化监听。原生 Win32、零第三方依赖，
+C++23 / CMake 构建，深度集成资源管理器右键菜单——大多数时候你根本不用打开命令行。
 
-> 状态：技术栈已定 —— C++23 / MSVC / CMake，只做 Windows。已有两个功能：
-> 查询某个文件或文件夹正被哪些进程使用（`fwcli users <文件|目录>`，支持文本 / JSON /
-> `--interface` Win32 图形界面并终止占用进程），通过 `fwcli manage add|remove|status`
-> 在资源管理器右键菜单中添加（含修复）或移除四项菜单：文件、文件夹和盘符的「查看占用」「监控文件访问」
-> （`--path`），可执行文件和快捷方式的「启动并监视文件访问」（`--launch`）「监视现有进程文件访问」
-> （`--existing`），不带参数运行打开主界面（快捷调用各界面、右键菜单分项管理、提示与帮助），以及按进程树监控文件操作
-> （`fwcli monitor --pid <pid>` / `--path` / `--launch` / `--existing`，支持 `--interface` Win32 图形界面，ETW 需要管理员权限，`fwcli` 以管理员清单构建，启动会弹 UAC）。`watcher.*` 仍是占位实现。
-> 构建与测试命令见 `CLAUDE.md` 的「常用命令」。
+## 为什么需要它
 
-## Claude Code 配置
+- **文件删不掉**：「操作无法完成，文件正由另一进程使用」——`fwcli users` 直接列出是谁占着它，还能在窗口里一键结束。
+- **说不清的软件行为**：某个安装程序到底改了哪些文件、谁在读写你的目录——`fwcli monitor` 基于 ETW 内核事件，逐条记录创建 / 打开 / 读 / 写 / 删除 / 重命名，精确到文件路径。
+- **多一步都不想操作**：注册一次右键菜单，之后所有查询与监控都是「右键 → 点一下」。
 
-| 路径 | 作用 | 是否入库 |
+## 功能
+
+### 查看文件占用（`fwcli users`）
+
+- 查询任意**文件、文件夹或盘符**当前正被哪些进程打开；文件夹在管理员权限下按 NT 设备路径前缀枚举系统句柄，连「只打开了目录句柄、没打开具体文件」的进程也能揪出来。
+- 文本、`--json`、`--interface` 原生图形窗口三种用法；图形窗口在后台线程执行查询，双击行看进程详情，还能**直接结束占用进程**（二次确认，禁止结束自身）。
+- 不会被异常句柄卡死：单个句柄的对象名查询在独立线程执行、带 200 ms 超时，超时即跳过继续扫下一个；关闭窗口时自动取消进行中的查询并等待线程退出。
+
+### 文件访问监控（`fwcli monitor`）
+
+- 基于 **ETW 内核 Provider**（Microsoft-Windows-Kernel-File / Kernel-Process）的事件流，读 / 写 / 关闭这类不带文件名的内核事件靠 `FileObject` 与 Create / Rename 事件跨进程关联还原出完整路径（句柄被继承、复制后多进程共用也能对上）。
+- 四种监控目标，互斥任选：
+
+  | 方式 | 参数 | 适用场景 |
+  |---|---|---|
+  | 按进程树 | `--pid <pid>` | 盯住一个进程及其**全部后代进程** |
+  | 按路径 | `--path <文件\|目录>` | 谁碰了这个文件 / 这棵目录树（支持盘符根 `D:\`） |
+  | 挂起启动 | `--launch <exe\|lnk>` | 从**第一微秒**起监控新程序：挂起启动 → 建 ETW 会话 → 恢复运行，解析 .lnk 快捷方式 |
+  | 已有进程 | `--existing <exe\|lnk>` | 监控已在运行的同名程序，多个实例全部作为根 |
+
+- 图形界面：「事件 / 路径」双 Tab；事件表 19 列逐条明细，IO 标志、创建选项、信息共享、信息类等位掩码自动按位解码成 `0x.. 名字|名字` 的可读文本；路径列宽按实测内容撑开、超长路径不截断；双击任意行弹出可复制的完整详情；可设自动停止时长。控制区下方是跨页一级速筛（命中任意列即保留并高亮）；二级条件（列 + 包含/不包含，按与/或组合）在「事件」页内部，可一键折叠——收起后只剩一行标题、事件列表拿回全部高度，条件照常生效，折叠状态也会持久化。路径页同时显示每条路径的操作计数与读写字节。列可完全自定义：右键列头可「隐藏列」或打开「编辑列」对话框勾选（至少保留一列，「恢复默认」一键还原），拖动列头调整顺序与列宽（手动拖宽后该表路径列不再自动撑开），点击列头排序（再点切换升降序，列头带箭头）；列显隐、顺序、列宽、排序、自动撑开与筛选区折叠状态偏好自动保存到程序同目录 `fwmonitor.ini`，下次启动恢复。
+
+### 资源管理器右键菜单（`fwcli manage`）
+
+一条命令注册 4 个菜单项（10 条 `HKCU` 注册表键），`status` 体检、损坏自动修复（指向旧程序、被 `LegacyDisable` 屏蔽都能救回来）、`remove` 干净卸载，`add` 幂等可反复执行：
+
+| 右键对象 | 菜单项 | 点击效果 |
 |---|---|---|
-| `CLAUDE.md` | 每次会话自动加载的项目约定 | 是 |
-| `.claude/settings.json` | 团队共享的权限规则（当前 `defaultMode: bypassPermissions`，只有 allow / deny 两层，无 ask） | 是 |
-| `.claude/settings.local.json` | 个人覆盖，优先级高于上面那个 | 否（已 gitignore） |
-| `.claude/commands/check.md` | `/check` 跑检查 | 是 |
-| `.claude/commands/review.md` | `/review` 审查未提交改动 | 是 |
-| `.claude/agents/reviewer.md` | 只读审查子智能体 | 是 |
-| `.gitattributes` | 统一换行符（`*.bat` 钉成 CRLF，其余 LF） | 是 |
+| 文件 / 文件夹 / 盘符 | 查看占用 | 打开该路径的占用查询窗口 |
+| 文件 / 文件夹 / 盘符 | 监控文件访问 | 打开该路径的监控窗口并自动开始 |
+| 可执行文件 / 快捷方式 | 启动并监视文件访问 | 挂起启动目标程序并全程监控 |
+| 可执行文件 / 快捷方式 | 监视现有进程文件访问 | 监控已在运行的同名进程 |
 
-需要个人权限覆盖时，新建 `.claude/settings.local.json`，格式与 `settings.json` 相同，
-只写你要覆盖的那几项。
+### 主界面（双击 `fwcli.exe`，不带参数）
+
+原生 Win32 主窗口集中所有入口：八个快捷按钮直达占用查询与各模式监控界面；
+右键菜单分项管理——每行一个菜单项，列出「已安装 / 未安装 / 已损坏 / 部分安装」状态，
+可单独添加、修复、移除，F5 刷新；显示当前权限与程序路径，内置可复制的帮助文档。
+
+## 快速上手
+
+拿到 `fwcli.exe` 后（编译方法见下节），双击即可打开主界面，或按需使用命令行：
+
+```bat
+:: 注册右键菜单，一次即可
+fwcli.exe manage add
+:: 打开主界面，所有功能点按钮直达
+fwcli.exe
+:: 文本查询占用
+fwcli.exe users C:\some\file
+:: 打开路径监控界面（文件、目录树或盘符根均可）
+fwcli.exe monitor --path D:\Data --interface
+```
+
+之后日常使用不再需要命令行：右键文件 / 文件夹 / 盘符选「查看占用」「监控文件访问」，
+右键程序或快捷方式选「启动并监视文件访问」「监视现有进程文件访问」。
+
+## 编译
+
+仅支持 Windows x64，需要 MSVC 与 CMake（生成器版本号取决于本机 VS）：
+
+```bat
+cmake -S . -B build-vs -G "Visual Studio 18 2026" -A x64
+cmake --build build-vs --config Release
+ctest --test-dir build-vs -C Release
+:: 产物在 build-vs\src\Release\fwcli.exe
+
+:: 或用 Ninja（裸 shell 里没有编译器，需经 scripts\msvc.bat 包装 vcvars）
+scripts\msvc.bat cmake -S . -B build -G Ninja
+scripts\msvc.bat cmake --build build
+```
+
+**权限说明**：`monitor` 使用的 ETW 内核会话必须有管理员权限；`fwcli.exe` 内嵌
+`requireAdministrator` 清单，启动即弹 UAC，请从资源管理器 / cmd / PowerShell 启动
+（Git Bash 无法代弹 UAC，会报 `Permission denied`）。仅支持 Windows x64；
+Windows 11 上经典右键菜单位于「显示更多选项」中。
+
+## 项目状态
+
+- **已完成**：占用查询（`file_users`）、ETW 监控（`etw_monitor` / `exec_target`）、三个原生界面（`users_ui` / `monitor_ui` / `main_ui`）、右键菜单管理（`shell_menu`）。纯状态机、筛选与列偏好逻辑、菜单逻辑与路径换算有单元测试（ctest 全绿），`users` / `monitor` 界面的主要流程已在本机管理员权限下手动验证。
+- **规划中**：目录变更监听与响应式动作（`watcher.*` 目前为占位实现，事件语义与 debounce 策略待定）。
 
 ## 文档
 
-- [用户使用说明](docs/usage.md) —— `fwcli` 的构建、权限、`users` / `manage` / `monitor` 子命令用法与输出说明
-- [环境与工具链结论](docs/environment.md) —— MSVC 工具链实测、vcvars64 的五个坑、clangd/IntelliSense；
-  `CLAUDE.md` 只留硬结论摘要，细节在这里
+- [用户使用说明](docs/usage.md) —— 全部子命令、参数、退出码、输出格式与界面操作细节

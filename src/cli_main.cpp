@@ -422,8 +422,15 @@ namespace {
                 p.counts.deletes, p.counts.closes, p.counts.read_bytes,
                 p.counts.write_bytes, p.paths.size());
             if (show_paths) {
-                for (const auto &path : p.paths)
-                    std::println("  path: {}", to_utf8(path));
+                for (const auto &entry : p.paths) {
+                    const auto &c = entry.counts;
+                    std::println(
+                        "  path: {} [creates={} reads={} writes={} renames={} "
+                        "deletes={} closes={} read_bytes={} write_bytes={}]",
+                        to_utf8(entry.path), c.creates, c.reads, c.writes,
+                        c.renames, c.deletes, c.closes, c.read_bytes,
+                        c.write_bytes);
+                }
             }
         }
         const auto &t = r.tree_total;
@@ -461,8 +468,15 @@ namespace {
                 p.counts.deletes, p.counts.closes, p.counts.read_bytes,
                 p.counts.write_bytes);
             for (size_t j = 0; j < p.paths.size(); ++j) {
-                std::print("{}\"{}\"", j == 0 ? "" : ",",
-                    json_escape(to_utf8(p.paths[j])));
+                const auto &entry = p.paths[j];
+                const auto &c = entry.counts;
+                std::print(
+                    "{}{{\"path\":\"{}\",\"creates\":{},\"reads\":{},"
+                    "\"writes\":{},\"renames\":{},\"deletes\":{},"
+                    "\"closes\":{},\"read_bytes\":{},\"write_bytes\":{}}}",
+                    j == 0 ? "" : ",", json_escape(to_utf8(entry.path)),
+                    c.creates, c.reads, c.writes, c.renames, c.deletes,
+                    c.closes, c.read_bytes, c.write_bytes);
             }
             std::print("]}}");
         }

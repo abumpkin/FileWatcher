@@ -85,4 +85,23 @@ namespace fw {
         return out;
     }
 
+    std::wstring to_crlf(const std::wstring &text) {
+        std::wstring out;
+        out.reserve(text.size() + 16);
+        for (size_t i = 0; i < text.size(); ++i) {
+            const wchar_t c = text[i];
+            if (c == L'\r') {
+                if (i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+                out += L"\r\n";
+            }
+            else if (c == L'\n') {
+                out += L"\r\n";
+            }
+            else {
+                out += c;
+            }
+        }
+        return out;
+    }
+
 } // namespace fw

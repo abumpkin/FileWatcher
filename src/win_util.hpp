@@ -19,4 +19,9 @@ namespace fw {
     // 取进程映像全路径；权限不足或进程不存在时返回空串。
     std::wstring process_image_path(std::uint32_t pid) noexcept;
 
+    // 把 \n / \r / \r\n 统一成 \r\n。EDIT 控件按 CRLF 解释换行，裸 \n
+    // 会被直接吞掉（整段连成一行）；CF_UNICODETEXT 剪贴板同理。
+    // 向多行 EDIT 设置含换行的文本前必须过一遍。
+    std::wstring to_crlf(const std::wstring &text);
+
 } // namespace fw

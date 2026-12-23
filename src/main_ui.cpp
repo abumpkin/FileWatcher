@@ -389,7 +389,8 @@ namespace fw {
                 L"添加/修复即可修正。\n"
                 L"• 菜单写入当前用户（HKCU\\Software\\Classes），仅对当前 "
                 L"Windows 账号生效；Windows 11 位于「显示更多选项」。";
-            ::SetWindowTextW(st.hint, text.c_str());
+            // 多行 EDIT 只认 CRLF，裸 \n 会被吞掉整段连成一行，必须归一化。
+            ::SetWindowTextW(st.hint, to_crlf(text).c_str());
         }
 
         void layout_columns(ui_state &st, int width) {
@@ -451,7 +452,9 @@ namespace fw {
             // 底部固定区域：状态栏 → 提示框 → 提示标题 → 所选操作行。
             const int status_h = scale(st, 24);
             const int status_y = client_h - margin - status_h;
-            const int hint_h = scale(st, 92);
+            // 提示文本归一化成 CRLF 后共 4 个逻辑行，其中「右键菜单管理」一条
+            // 在默认窗口宽度下会折成两行，按 6 行留高，避免露出滚动条。
+            const int hint_h = scale(st, 116);
             const int hint_y = status_y - gap - hint_h;
             const int hint_label_y = hint_y - label_h - scale(st, 2);
             const int sel_row_y = hint_label_y - gap - row_h;

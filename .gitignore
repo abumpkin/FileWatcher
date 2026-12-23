@@ -1,5 +1,7 @@
-# 个人本地覆盖，不入库
-.claude/settings.local.json
+# Claude Code 相关（项目约定/权限/命令/子智能体）一律不入库；
+# 工作树仍保留这些文件，CLAUDE.md 照常每次会话加载
+CLAUDE.md
+.claude/
 
 # 密钥/环境
 .env
@@ -8,7 +10,7 @@
 *.pem
 *.key
 
-# C++ / CMake（选型后生效）
+# C++ / CMake
 build/
 build-*/
 out/

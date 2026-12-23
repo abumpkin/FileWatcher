@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cwctype>
-#include <set>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,6 +19,8 @@ namespace fw {
         std::uint64_t closes = 0;
         std::uint64_t read_bytes = 0;
         std::uint64_t write_bytes = 0;
+
+        bool operator==(const file_op_counts &other) const = default;
 
         void add(const file_op_counts &o) noexcept {
             creates += o.creates;
@@ -76,13 +78,38 @@ namespace fw {
         std::uint64_t offset = 0;            // read/write 的 ByteOffset
     };
 
+    // 单条路径上的操作计数（该路径发生了什么）。
+    struct path_file_stats {
+        std::wstring path;
+        file_op_counts counts;
+    };
+
     struct process_file_stats {
         std::uint32_t pid = 0;
         std::uint32_t parent_pid = 0;
-        std::wstring image_name;         // 映像名/路径；快照来源的通常是 exe 名
-        file_op_counts counts;           // 该进程自己的文件操作计数
-        std::vector<std::wstring> paths; // 该进程触及过的去重路径
+        std::wstring image_name; // 映像名/路径；快照来源的通常是 exe 名
+        file_op_counts counts;   // 该进程自己的文件操作计数
+        // 该进程触及过的去重路径及各自的操作计数（按路径排序）。
+        std::vector<path_file_stats> paths;
     };
+
+    // 紧凑的操作计数摘要，例如「创2 读15 写3 关2」；只列非零项，全零为 "-"。
+    inline std::wstring format_op_summary(const file_op_counts &c) {
+        std::wstring out;
+        const auto add = [&out](const wchar_t *label, std::uint64_t n) {
+            if (n == 0) return;
+            if (!out.empty()) out += L' ';
+            out += label;
+            out += std::to_wstring(n);
+        };
+        add(L"创", c.creates);
+        add(L"读", c.reads);
+        add(L"写", c.writes);
+        add(L"改", c.renames);
+        add(L"删", c.deletes);
+        add(L"关", c.closes);
+        return out.empty() ? std::wstring(L"-") : out;
+    }
 
     struct monitor_report {
         std::uint32_t root_pid = 0;
@@ -159,8 +186,7 @@ namespace fw {
                 if (!path_is_dir_) return false;
                 // 盘符根目录（"D:\"）的过滤器本身以分隔符结尾，
                 // 前缀命中后子路径直接跟在后面，没有再叠一个分隔符。
-                if (path_filter_[n - 1] == L'\\' ||
-                    path_filter_[n - 1] == L'/')
+                if (path_filter_[n - 1] == L'\\' || path_filter_[n - 1] == L'/')
                     return true;
                 return p[n] == L'\\' || p[n] == L'/';
             }
@@ -279,7 +305,7 @@ namespace fw {
                     node &n = ensure_node(pid);
                     ++n.counts.creates;
                     open_files_[file_object] = path;
-                    n.paths.insert(path);
+                    ++n.paths[path].creates;
                     return;
                 }
                 node *n = find_node(pid);
@@ -287,7 +313,7 @@ namespace fw {
                 ++n->counts.creates;
                 if (!path.empty()) {
                     open_files_[file_object] = path;
-                    n->paths.insert(path);
+                    ++n->paths[path].creates;
                 }
             }
 
@@ -300,7 +326,9 @@ namespace fw {
                     node &n = ensure_node(pid);
                     ++n.counts.reads;
                     n.counts.read_bytes += size;
-                    n.paths.insert(it->second);
+                    auto &pc = n.paths[it->second];
+                    ++pc.reads;
+                    pc.read_bytes += size;
                     return;
                 }
                 node *n = find_node(pid);
@@ -308,7 +336,11 @@ namespace fw {
                 ++n->counts.reads;
                 n->counts.read_bytes += size;
                 const auto it = open_files_.find(file_object);
-                if (it != open_files_.end()) n->paths.insert(it->second);
+                if (it != open_files_.end()) {
+                    auto &pc = n->paths[it->second];
+                    ++pc.reads;
+                    pc.read_bytes += size;
+                }
             }
 
             void on_write(std::uint32_t pid, std::uint64_t file_object,
@@ -320,7 +352,9 @@ namespace fw {
                     node &n = ensure_node(pid);
                     ++n.counts.writes;
                     n.counts.write_bytes += size;
-                    n.paths.insert(it->second);
+                    auto &pc = n.paths[it->second];
+                    ++pc.writes;
+                    pc.write_bytes += size;
                     return;
                 }
                 node *n = find_node(pid);
@@ -328,7 +362,11 @@ namespace fw {
                 ++n->counts.writes;
                 n->counts.write_bytes += size;
                 const auto it = open_files_.find(file_object);
-                if (it != open_files_.end()) n->paths.insert(it->second);
+                if (it != open_files_.end()) {
+                    auto &pc = n->paths[it->second];
+                    ++pc.writes;
+                    pc.write_bytes += size;
+                }
             }
 
             void on_rename(std::uint32_t pid, std::uint64_t file_object,
@@ -341,7 +379,7 @@ namespace fw {
                     node &n = ensure_node(pid);
                     ++n.counts.renames;
                     open_files_[file_object] = new_path;
-                    n.paths.insert(new_path);
+                    ++n.paths[new_path].renames;
                     return;
                 }
                 node *n = find_node(pid);
@@ -349,7 +387,7 @@ namespace fw {
                 ++n->counts.renames;
                 if (!new_path.empty()) {
                     open_files_[file_object] = new_path;
-                    n->paths.insert(new_path);
+                    ++n->paths[new_path].renames;
                 }
             }
 
@@ -371,7 +409,7 @@ namespace fw {
                     }
                     node &n = ensure_node(pid);
                     ++n.counts.deletes;
-                    n.paths.insert(matched);
+                    ++n.paths[matched].deletes;
                     return;
                 }
                 node *n = find_node(pid);
@@ -379,11 +417,11 @@ namespace fw {
                 ++n->counts.deletes;
                 if (!path.empty()) {
                     open_files_[file_object] = path;
-                    n->paths.insert(path);
+                    ++n->paths[path].deletes;
                 }
                 else {
                     const auto it = open_files_.find(file_object);
-                    if (it != open_files_.end()) n->paths.insert(it->second);
+                    if (it != open_files_.end()) ++n->paths[it->second].deletes;
                 }
             }
 
@@ -394,6 +432,7 @@ namespace fw {
                     if (path_matches(it->second)) {
                         node &n = ensure_node(pid);
                         ++n.counts.closes;
+                        ++n.paths[it->second].closes;
                     }
                     open_files_.erase(it);
                     return;
@@ -401,7 +440,11 @@ namespace fw {
                 node *n = find_node(pid);
                 if (n == nullptr) return;
                 ++n->counts.closes;
-                open_files_.erase(file_object);
+                const auto it = open_files_.find(file_object);
+                if (it != open_files_.end()) {
+                    ++n->paths[it->second].closes;
+                    open_files_.erase(it);
+                }
             }
 
             std::uint64_t events_seen = 0;
@@ -421,7 +464,9 @@ namespace fw {
                     s.parent_pid = n.parent_pid;
                     s.image_name = n.image_name;
                     s.counts = n.counts;
-                    s.paths.assign(n.paths.begin(), n.paths.end());
+                    s.paths.reserve(n.paths.size());
+                    for (const auto &[path, counts] : n.paths)
+                        s.paths.push_back({path, counts});
                     r.tree_total.add(n.counts);
                     r.processes.push_back(std::move(s));
                 }
@@ -438,7 +483,8 @@ namespace fw {
                 std::uint32_t parent_pid = 0;
                 std::wstring image_name;
                 file_op_counts counts;
-                std::set<std::wstring> paths;
+                // 该进程触及过的路径 → 这条路径上的操作计数（按路径排序）。
+                std::map<std::wstring, file_op_counts> paths;
             };
 
             node *find_node(std::uint32_t pid) {

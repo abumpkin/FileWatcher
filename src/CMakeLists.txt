@@ -7,6 +7,7 @@ add_library(fw STATIC
   exec_target.cpp
   shell_menu.cpp
   detail_dialog.cpp
+  column_dialog.cpp
   users_ui.cpp
   monitor_ui.cpp
   main_ui.cpp)

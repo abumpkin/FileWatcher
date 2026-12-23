@@ -1,4 +1,5 @@
 #include "detail_dialog.hpp"
+#include "win_util.hpp"
 
 #include <cstring>
 #include <utility>
@@ -20,26 +21,6 @@ namespace fw {
 
         int detail_scale(const detail_dialog_state &d, int value) {
             return ::MulDiv(value, static_cast<int>(d.dpi), 96);
-        }
-
-        // EDIT 控件与 CF_UNICODETEXT 都按 CRLF 解释换行，先把 \n / \r 归一化。
-        std::wstring to_crlf(const std::wstring &text) {
-            std::wstring out;
-            out.reserve(text.size() + 16);
-            for (size_t i = 0; i < text.size(); ++i) {
-                const wchar_t c = text[i];
-                if (c == L'\r') {
-                    if (i + 1 < text.size() && text[i + 1] == L'\n') ++i;
-                    out += L"\r\n";
-                }
-                else if (c == L'\n') {
-                    out += L"\r\n";
-                }
-                else {
-                    out += c;
-                }
-            }
-            return out;
         }
 
         void layout_detail_dialog(

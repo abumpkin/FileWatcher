@@ -66,9 +66,17 @@ namespace fw {
             return ::MulDiv(value, static_cast<int>(st.dpi), 96);
         }
 
+        // 末段显示名：容忍结尾分隔符。右键盘符菜单项展开出的正是 "D:\"
+        // 这种带尾分隔符的路径，原实现会返回空串让标题出现空洞。
         std::wstring base_name(const std::wstring &path) {
-            const size_t pos = path.find_last_of(L"\\/");
-            return pos == std::wstring::npos ? path : path.substr(pos + 1);
+            size_t end = path.size();
+            while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/'))
+                --end;
+            if (end == 0) return path;
+            const size_t pos = path.find_last_of(L"\\/", end - 1);
+            if (pos == std::wstring::npos || pos + 1 >= end)
+                return path.substr(0, end);
+            return path.substr(pos + 1, end - pos - 1);
         }
 
         std::wstring win32_error_text(DWORD err) {
